@@ -1,0 +1,485 @@
+// File Provider shim. Everything here is a thin translation between the
+// NSFileProviderReplicatedExtension callbacks and `peppercorn_call` in Rust.
+import FileProvider
+import Foundation
+import UniformTypeIdentifiers
+
+private typealias DoneFn = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>) -> Void
+private typealias ProgressFn = @convention(c) (UnsafeMutableRawPointer, UInt64, UInt64) -> Void
+
+@_silgen_name("peppercorn_call")
+private func peppercorn_call(_ method: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer,
+                             _ done: DoneFn, _ progress: ProgressFn) -> UInt64
+@_silgen_name("peppercorn_cancel")
+private func peppercorn_cancel(_ request: UInt64)
+
+// MARK: - Wire types
+
+private struct WireItem: Codable {
+    let id: String
+    let parent: String
+    let name: String
+    let is_dir: Bool
+    let size: Int64
+    let mtime: Double?
+    let ctime: Double?
+    let content_version: String
+    let meta_version: String
+    let read_only: Bool
+}
+
+private struct WireError: Codable, Error {
+    let kind: String
+    let message: String
+    let existing: WireItem?
+}
+
+private struct Reply<T: Decodable>: Decodable {
+    let ok: T?
+    let err: WireError?
+}
+
+private struct Empty: Codable {}
+private struct Listing: Codable { let items: [WireItem]; let next: String? }
+private struct AnchorReply: Codable { let anchor: String }
+private struct Changes: Codable { let updated: [WireItem]; let deleted: [String]; let anchor: String }
+
+/// Keeps a request's Swift side alive while Rust works on it.
+private final class Pending {
+    let progress: Progress?
+    let finish: (Data) -> Void
+    init(progress: Progress?, finish: @escaping (Data) -> Void) {
+        self.progress = progress
+        self.finish = finish
+    }
+}
+
+/// Start a request in Rust. `then` runs on a Rust thread when it completes.
+/// Cancelling `progress` cancels the request (and the backend's future).
+private func call<R: Decodable>(_ method: String, _ args: [String: Any?], as _: R.Type, progress: Progress? = nil,
+                                then: @escaping (Result<R, WireError>) -> Void) {
+    let clean = args.compactMapValues { $0 }
+    guard let data = try? JSONSerialization.data(withJSONObject: clean), let json = String(data: data, encoding: .utf8) else {
+        then(.failure(WireError(kind: "other", message: "could not encode \(method)", existing: nil)))
+        return
+    }
+    let pending = Pending(progress: progress) { bytes in
+        guard let reply = try? JSONDecoder().decode(Reply<R>.self, from: bytes) else {
+            then(.failure(WireError(kind: "other", message: "could not decode reply to \(method)", existing: nil)))
+            return
+        }
+        if let err = reply.err {
+            then(.failure(err))
+        } else if let ok = reply.ok {
+            then(.success(ok))
+        } else {
+            then(.failure(WireError(kind: "other", message: "empty reply to \(method)", existing: nil)))
+        }
+    }
+    let ctx = Unmanaged.passRetained(pending).toOpaque()
+    let done: DoneFn = { ctx, reply in
+        let pending = Unmanaged<Pending>.fromOpaque(ctx).takeRetainedValue()
+        pending.finish(Data(bytes: reply, count: strlen(reply)))
+        // The system treats the request as running until its progress finishes.
+        if let progress = pending.progress, !progress.isCancelled {
+            if progress.totalUnitCount <= 0 { progress.totalUnitCount = 1 }
+            progress.completedUnitCount = progress.totalUnitCount
+        }
+    }
+    let report: ProgressFn = { ctx, done, total in
+        guard let progress = Unmanaged<Pending>.fromOpaque(ctx).takeUnretainedValue().progress else { return }
+        if total > 0 { progress.totalUnitCount = Int64(total) }
+        progress.completedUnitCount = Int64(done)
+    }
+    let request = method.withCString { m in json.withCString { a in peppercorn_call(m, a, ctx, done, report) } }
+    progress?.cancellationHandler = { peppercorn_cancel(request) }
+}
+
+private func nsError(_ e: WireError) -> NSError {
+    switch e.kind {
+    case "not_found":
+        return NSFileProviderError(.noSuchItem) as NSError
+    case "already_exists":
+        if let existing = e.existing {
+            return NSError.fileProviderErrorForCollision(with: Item(existing)) as NSError
+        }
+        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteFileExistsError)
+    case "permission_denied":
+        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+    case "unsupported":
+        return NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+    case "unavailable":
+        return NSFileProviderError(.serverUnreachable) as NSError
+    case "anchor_expired":
+        return NSFileProviderError(.syncAnchorExpired) as NSError
+    case "cancelled":
+        return NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+    default:
+        if #available(macOS 13.0, *) {
+            return NSFileProviderError(.cannotSynchronize) as NSError
+        }
+        return NSFileProviderError(.serverUnreachable) as NSError
+    }
+}
+
+// The root is the empty string on the Rust side.
+private func ident(_ s: String) -> NSFileProviderItemIdentifier {
+    s.isEmpty ? .rootContainer : NSFileProviderItemIdentifier(rawValue: s)
+}
+
+private func wireId(_ i: NSFileProviderItemIdentifier) -> String {
+    i == .rootContainer ? "" : i.rawValue
+}
+
+// MARK: - Item
+
+private final class Item: NSObject, NSFileProviderItem {
+    let w: WireItem
+    init(_ w: WireItem) { self.w = w }
+
+    var itemIdentifier: NSFileProviderItemIdentifier { ident(w.id) }
+    var parentItemIdentifier: NSFileProviderItemIdentifier { ident(w.parent) }
+    var filename: String { w.name }
+    var contentType: UTType {
+        if w.is_dir { return .folder }
+        let ext = (w.name as NSString).pathExtension
+        return (ext.isEmpty ? nil : UTType(filenameExtension: ext)) ?? .data
+    }
+    var capabilities: NSFileProviderItemCapabilities {
+        if w.is_dir {
+            if w.read_only { return [.allowsReading, .allowsContentEnumerating] }
+            return [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+        }
+        if w.read_only { return [.allowsReading, .allowsEvicting] }
+        return [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting, .allowsEvicting]
+    }
+    var documentSize: NSNumber? { w.is_dir ? nil : NSNumber(value: w.size) }
+    var contentModificationDate: Date? { w.mtime.map { Date(timeIntervalSince1970: $0) } }
+    var creationDate: Date? { w.ctime.map { Date(timeIntervalSince1970: $0) } }
+    var itemVersion: NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data(w.content_version.utf8), metadataVersion: Data(w.meta_version.utf8))
+    }
+}
+
+// MARK: - Extension
+
+private var sharedManager: NSFileProviderManager?
+
+@objc(PeppercornFileProviderExtension)
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
+    let domain: NSFileProviderDomain
+    let manager: NSFileProviderManager?
+
+    required init(domain: NSFileProviderDomain) {
+        self.domain = domain
+        self.manager = NSFileProviderManager(for: domain)
+        super.init()
+        sharedManager = manager
+        call("init", [:], as: Empty.self) { _ in }
+    }
+
+    func invalidate() {}
+
+    func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
+              completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        if identifier == .trashContainer || identifier == .workingSet {
+            completionHandler(nil, NSFileProviderError(.noSuchItem))
+            return Progress()
+        }
+        let progress = Progress(totalUnitCount: 1)
+        call("item", ["id": wireId(identifier)], as: WireItem.self, progress: progress) { result in
+            switch result {
+            case .success(let w): completionHandler(Item(w), nil)
+            case .failure(let e): completionHandler(nil, nsError(e))
+            }
+        }
+        return progress
+    }
+
+    func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?,
+                       request: NSFileProviderRequest,
+                       completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
+        // Rust reports bytes; until the first report the total is unknown.
+        let progress = Progress(totalUnitCount: -1)
+        guard let tmp = try? manager?.temporaryDirectoryURL() else {
+            completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+            return progress
+        }
+        let dest = tmp.appendingPathComponent(UUID().uuidString)
+        call("fetch", ["id": wireId(itemIdentifier), "dest": dest.path], as: WireItem.self, progress: progress) { result in
+            switch result {
+            case .success(let w):
+                completionHandler(dest, Item(w), nil)
+            case .failure(let e):
+                try? FileManager.default.removeItem(at: dest)
+                completionHandler(nil, nil, nsError(e))
+            }
+        }
+        return progress
+    }
+
+    func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
+                    options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        let type = itemTemplate.contentType ?? .data
+        if type == .symbolicLink || type == .aliasFile {
+            // Not representable yet; the system keeps the item local and marks it as not syncing.
+            completionHandler(nil, [], false, NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError))
+            return Progress()
+        }
+        let args: [String: Any?] = [
+            "parent": wireId(itemTemplate.parentItemIdentifier),
+            "name": itemTemplate.filename,
+            "is_dir": type == .folder || (url == nil && type.conforms(to: .directory)),
+            "content": url?.path,
+            "may_exist": options.contains(.mayAlreadyExist),
+        ]
+        let progress = Progress(totalUnitCount: 1)
+        call("create", args, as: WireItem.self, progress: progress) { result in
+            switch result {
+            case .success(let w): completionHandler(Item(w), [], false, nil)
+            case .failure(let e): completionHandler(nil, [], false, nsError(e))
+            }
+        }
+        return progress
+    }
+
+    func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion,
+                    changedFields: NSFileProviderItemFields, contents newContents: URL?,
+                    options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        var args: [String: Any?] = ["id": wireId(item.itemIdentifier)]
+        if changedFields.contains(.filename) { args["name"] = item.filename }
+        if changedFields.contains(.parentItemIdentifier) { args["parent"] = wireId(item.parentItemIdentifier) }
+        if changedFields.contains(.contents), let url = newContents { args["content"] = url.path }
+        let progress = Progress(totalUnitCount: 1)
+        call("modify", args, as: WireItem.self, progress: progress) { result in
+            switch result {
+            case .success(let w): completionHandler(Item(w), [], false, nil)
+            case .failure(let e): completionHandler(nil, [], false, nsError(e))
+            }
+        }
+        return progress
+    }
+
+    func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
+                    options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
+                    completionHandler: @escaping (Error?) -> Void) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        call("delete", ["id": wireId(identifier)], as: Empty.self, progress: progress) { result in
+            switch result {
+            case .success: completionHandler(nil)
+            case .failure(let e): completionHandler(nsError(e))
+            }
+        }
+        return progress
+    }
+
+    func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        if containerItemIdentifier == .trashContainer {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+        }
+        return Enumerator(container: containerItemIdentifier)
+    }
+}
+
+// MARK: - Enumerator
+
+private final class Enumerator: NSObject, NSFileProviderEnumerator {
+    let container: NSFileProviderItemIdentifier
+    init(container: NSFileProviderItemIdentifier) { self.container = container }
+
+    func invalidate() {}
+
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        if container == .workingSet {
+            // The working set is only used as the channel for change notifications.
+            observer.finishEnumerating(upTo: nil)
+            return
+        }
+        // The system's two "first page" markers mean no cursor; anything else is one of ours.
+        let first = page.rawValue == (NSFileProviderPage.initialPageSortedByName as Data)
+            || page.rawValue == (NSFileProviderPage.initialPageSortedByDate as Data)
+        let cursor = first ? nil : String(data: page.rawValue, encoding: .utf8)
+        call("list", ["id": wireId(container), "cursor": cursor], as: Listing.self) { result in
+            switch result {
+            case .success(let l):
+                observer.didEnumerate(l.items.map { Item($0) })
+                observer.finishEnumerating(upTo: l.next.map { NSFileProviderPage(Data($0.utf8)) })
+            case .failure(let e):
+                observer.finishEnumeratingWithError(nsError(e))
+            }
+        }
+    }
+
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        let token = String(data: anchor.rawValue, encoding: .utf8) ?? ""
+        let container = self.container
+        call("changes", ["anchor": token], as: Changes.self) { result in
+            switch result {
+            case .success(let c):
+                var updated = c.updated
+                if container != .workingSet {
+                    let me = wireId(container)
+                    updated = updated.filter { $0.parent == me }
+                }
+                if !updated.isEmpty { observer.didUpdate(updated.map { Item($0) }) }
+                if !c.deleted.isEmpty { observer.didDeleteItems(withIdentifiers: c.deleted.map { ident($0) }) }
+                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(c.anchor.utf8)), moreComing: false)
+            case .failure(let e):
+                observer.finishEnumeratingWithError(nsError(e))
+                if e.kind == "anchor_expired" {
+                    // Our record of what the system has been told is gone, so we
+                    // cannot say what changed. Have it re-enumerate everything it holds.
+                    sharedManager?.reimportItems(below: .rootContainer) { error in
+                        if let error = error { NSLog("peppercorn: reimport failed: %@", String(describing: error)) }
+                    }
+                }
+            }
+        }
+    }
+
+    func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        call("anchor", [:], as: AnchorReply.self) { result in
+            switch result {
+            case .success(let a): completionHandler(NSFileProviderSyncAnchor(Data(a.anchor.utf8)))
+            case .failure: completionHandler(nil)
+            }
+        }
+    }
+}
+
+// MARK: - Entry points called from Rust
+
+@_cdecl("peppercorn_shim_log")
+public func peppercornShimLog(_ msg: UnsafePointer<CChar>) {
+    NSLog("%@", String(cString: msg))
+}
+
+/// The backend reported remote changes: ask the system to enumerate them.
+@_cdecl("peppercorn_shim_signal")
+public func peppercornShimSignal() {
+    sharedManager?.signalEnumerator(for: .workingSet) { error in
+        if let error = error { NSLog("peppercorn: signalEnumerator failed: %@", String(describing: error)) }
+    }
+}
+
+/// The app group container shared by the app and the extension, as a
+/// malloc'd C string, or nil when the bundle does not declare one.
+@_cdecl("peppercorn_shim_shared_dir")
+public func peppercornShimSharedDir() -> UnsafeMutablePointer<CChar>? {
+    guard let group = Bundle.main.object(forInfoDictionaryKey: "PeppercornAppGroup") as? String,
+          let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    else { return nil }
+    return strdup(url.path)
+}
+
+private var hostTimer: DispatchSourceTimer?
+
+/// Runs in the containing app: add or remove the File Provider domain.
+@_cdecl("peppercorn_shim_host")
+public func peppercornShimHost(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>, _ displayName: UnsafePointer<CChar>, _ pollSeconds: Double) -> Int32 {
+    let command = String(cString: cmd)
+    relaunchThroughLaunchServicesIfNeeded(command)
+    let domain = NSFileProviderDomain(
+        identifier: NSFileProviderDomainIdentifier(rawValue: String(cString: domainId)),
+        displayName: String(cString: displayName))
+    func fail(_ what: String, _ error: Error) -> Never {
+        FileHandle.standardError.write(Data("peppercorn: \(what) failed: \(error)\n".utf8))
+        exit(1)
+    }
+    if command == "run" {
+        // Stay alive as the drive's agent. macOS stops the extension when it is
+        // idle, so something has to wake it to look for remote changes.
+        NSFileProviderManager.add(domain) { error in
+            if let error = error { fail("run", error) }
+            guard pollSeconds > 0 else {
+                print("serving \(domain.identifier.rawValue)")
+                return
+            }
+            print("serving \(domain.identifier.rawValue); checking for remote changes every \(pollSeconds)s")
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.schedule(deadline: .now(), repeating: max(pollSeconds, 1))
+            timer.setEventHandler {
+                NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+            }
+            timer.resume()
+            hostTimer = timer
+        }
+    } else if command == "status" {
+        NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
+            if let error = error { fail("status", error) }
+            if domains.isEmpty { print("no domains registered") }
+            let group = DispatchGroup()
+            for d in domains {
+                group.enter()
+                let done: (URL?, Error?) -> Void = { url, _ in
+                    print("\(d.identifier.rawValue): \(d.displayName)  enabled=\(d.userEnabled) disconnected=\(d.isDisconnected)  \(url?.path ?? "(no location)")")
+                    group.leave()
+                }
+                if let m = NSFileProviderManager(for: d) { m.getUserVisibleURL(for: .rootContainer, completionHandler: done) } else { done(nil, nil) }
+            }
+            group.notify(queue: .global()) { exit(0) }
+        }
+    } else if command == "unregister" {
+        NSFileProviderManager.remove(domain) { error in
+            if let error = error { fail("unregister", error) }
+            print("removed domain \(domain.identifier.rawValue)")
+            exit(0)
+        }
+    } else {
+        NSFileProviderManager.add(domain) { error in
+            if let error = error { fail("register", error) }
+            guard let manager = NSFileProviderManager(for: domain) else {
+                print("registered domain \(domain.identifier.rawValue)")
+                exit(0)
+            }
+            manager.getUserVisibleURL(for: .rootContainer) { url, error in
+                if let url = url {
+                    print(url.path)
+                } else {
+                    print("registered domain \(domain.identifier.rawValue) (location not available yet)")
+                }
+                exit(0)
+            }
+        }
+    }
+    dispatchMain()
+}
+
+/// fileproviderd only recognises the caller as the provider's app when it was
+/// started by LaunchServices. If someone ran the binary straight from a shell,
+/// run the same command again through `open` and relay its output.
+private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
+    let env = ProcessInfo.processInfo.environment
+    guard let bundleId = Bundle.main.bundleIdentifier else { return }
+    if env["PEPPERCORN_RELAUNCHED"] != nil { return }
+    if env["XPC_SERVICE_NAME"]?.hasPrefix("application.\(bundleId).") == true { return }
+
+    let out = FileManager.default.temporaryDirectory.appendingPathComponent("peppercorn-\(UUID().uuidString).out")
+    FileManager.default.createFile(atPath: out.path, contents: nil)
+    defer { try? FileManager.default.removeItem(at: out) }
+    let open = Process()
+    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    if command == "run" {
+        open.arguments = ["-n", "--env", "PEPPERCORN_RELAUNCHED=1", Bundle.main.bundlePath, "--args", command]
+        do { try open.run() } catch { return }
+        open.waitUntilExit()
+        print("started in the background (quit it with: pkill -f '\(Bundle.main.bundlePath)/Contents/MacOS')")
+        exit(open.terminationStatus)
+    }
+    open.arguments = ["-n", "-W", "--stdout", out.path, "--stderr", out.path, "--env", "PEPPERCORN_RELAUNCHED=1",
+                      Bundle.main.bundlePath, "--args", command]
+    open.standardError = FileHandle.nullDevice  // `open -W` complains if the app has already exited
+    do { try open.run() } catch { return }
+    open.waitUntilExit()
+    // The app may outlive `open` by a moment; wait for its output.
+    var data = Data()
+    for _ in 0..<100 {
+        data = (try? Data(contentsOf: out)) ?? Data()
+        if !data.isEmpty { break }
+        usleep(100_000)
+    }
+    FileHandle.standardOutput.write(data)
+    exit(String(data: data, encoding: .utf8)?.contains("peppercorn: \(command) failed") == true ? 1 : 0)
+}

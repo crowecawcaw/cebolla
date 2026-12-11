@@ -1,0 +1,5 @@
+[package]
+name = "peppercorn-bundle"
+version = "0.0.1"
+edition = "2021"
+description = "Packages a peppercorn binary into a signed macOS app with an embedded File Provider extension"

@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/peppercorn", "crates/peppercorn-bundle", "examples/s3drive"]

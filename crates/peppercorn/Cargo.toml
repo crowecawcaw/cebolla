@@ -1,0 +1,15 @@
+[package]
+name = "peppercorn"
+version = "0.0.1"
+edition = "2021"
+description = "Implement one async trait, get an OS-native cloud-files integration (macOS File Provider; Windows and Linux planned)"
+repository = "https://github.com/crowecawcaw/peppercorn"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
