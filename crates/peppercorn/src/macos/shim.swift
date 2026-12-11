@@ -12,6 +12,8 @@ private func peppercorn_call(_ method: UnsafePointer<CChar>, _ args: UnsafePoint
                              _ done: DoneFn, _ progress: ProgressFn) -> UInt64
 @_silgen_name("peppercorn_cancel")
 private func peppercorn_cancel(_ request: UInt64)
+@_silgen_name("peppercorn_pending")
+private func peppercorn_pending(_ json: UnsafePointer<CChar>)
 
 // MARK: - Wire types
 
@@ -110,6 +112,10 @@ private func nsError(_ e: WireError) -> NSError {
         return NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
     case "unavailable":
         return NSFileProviderError(.serverUnreachable) as NSError
+    case "unauthenticated":
+        return NSFileProviderError(.notAuthenticated) as NSError
+    case "quota_exceeded":
+        return NSFileProviderError(.insufficientQuota) as NSError
     case "anchor_expired":
         return NSFileProviderError(.syncAnchorExpired) as NSError
     case "cancelled":
@@ -176,9 +182,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         super.init()
         sharedManager = manager
         call("init", [:], as: Empty.self) { _ in }
+        reportPendingItems {}
     }
 
     func invalidate() {}
+
+    /// The system's queue of items waiting to sync changed.
+    func pendingItemsDidChange(completionHandler: @escaping () -> Void) {
+        reportPendingItems(then: completionHandler)
+    }
+
+    private func reportPendingItems(then: @escaping () -> Void) {
+        guard #available(macOS 11.3, *), let enumerator = manager?.enumeratorForPendingItems() else { return then() }
+        PendingReader(enumerator, then: then).read(from: NSFileProviderPage(Data()))
+    }
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
@@ -349,6 +366,73 @@ private final class Enumerator: NSObject, NSFileProviderEnumerator {
     }
 }
 
+// MARK: - Pending items
+
+/// Reads the system's pending set and hands it to Rust for the status report.
+@available(macOS 11.3, *)
+private final class PendingReader: NSObject, NSFileProviderEnumerationObserver {
+    private static var running = Set<PendingReader>()
+    private static let lock = NSLock()
+    private static let limit = 200
+
+    private let enumerator: NSFileProviderPendingSetEnumerator
+    private let then: () -> Void
+    private var items: [[String: Any]] = []
+    private var truncated = false
+
+    init(_ enumerator: NSFileProviderPendingSetEnumerator, then: @escaping () -> Void) {
+        self.enumerator = enumerator
+        self.then = then
+    }
+
+    func read(from page: NSFileProviderPage) {
+        // The enumerator does not keep its observer alive.
+        Self.lock.lock(); Self.running.insert(self); Self.lock.unlock()
+        enumerator.enumerateItems(for: self, startingAt: page)
+    }
+
+    func didEnumerate(_ updatedItems: [NSFileProviderItemProtocol]) {
+        for item in updatedItems {
+            // The root shows up here while the system first reconciles it.
+            let id = item.itemIdentifier
+            if id == .rootContainer || id == .trashContainer || id == .workingSet || item.filename.isEmpty { continue }
+            if items.count >= Self.limit { truncated = true; break }
+            let error = (item.uploadingError ?? nil) ?? (item.downloadingError ?? nil)
+            var entry: [String: Any] = [
+                "parent": wireId(item.parentItemIdentifier),
+                "name": item.filename,
+                "size": ((item.documentSize ?? nil)?.uint64Value) ?? 0,
+                "upload": !(item.isUploaded ?? true),
+            ]
+            if let error = error { entry["error"] = error.localizedDescription }
+            items.append(entry)
+        }
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        if let next = nextPage, !truncated {
+            enumerator.enumerateItems(for: self, startingAt: next)
+            return
+        }
+        if #available(macOS 13.0, *), enumerator.isMaximumSizeReached { truncated = true }
+        finish(report: true)
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        NSLog("peppercorn: reading pending items failed: %@", String(describing: error))
+        finish(report: false)
+    }
+
+    private func finish(report: Bool) {
+        let reply: [String: Any] = ["items": items, "truncated": truncated]
+        if report, let data = try? JSONSerialization.data(withJSONObject: reply), let json = String(data: data, encoding: .utf8) {
+            json.withCString { peppercorn_pending($0) }
+        }
+        then()
+        Self.lock.lock(); Self.running.remove(self); Self.lock.unlock()
+    }
+}
+
 // MARK: - Entry points called from Rust
 
 @_cdecl("peppercorn_shim_log")
@@ -361,6 +445,23 @@ public func peppercornShimLog(_ msg: UnsafePointer<CChar>) {
 public func peppercornShimSignal() {
     sharedManager?.signalEnumerator(for: .workingSet) { error in
         if let error = error { NSLog("peppercorn: signalEnumerator failed: %@", String(describing: error)) }
+    }
+}
+
+/// A failure the system holds work back for is over: have it try again.
+@_cdecl("peppercorn_shim_resolved")
+public func peppercornShimResolved(_ kind: Int32) {
+    let code: NSFileProviderError.Code
+    switch kind {
+    case 0: code = .notAuthenticated
+    case 1: code = .insufficientQuota
+    case 2: code = .serverUnreachable
+    default:
+        guard #available(macOS 13.0, *) else { return }
+        code = .cannotSynchronize
+    }
+    sharedManager?.signalErrorResolved(NSFileProviderError(code)) { error in
+        if let error = error { NSLog("peppercorn: signalErrorResolved failed: %@", String(describing: error)) }
     }
 }
 
@@ -480,6 +581,7 @@ private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
         if !data.isEmpty { break }
         usleep(100_000)
     }
-    FileHandle.standardOutput.write(data)
+    // Not `write(_:)`: that raises an Objective-C exception if stdout is a closed pipe.
+    try? FileHandle.standardOutput.write(contentsOf: data)
     exit(String(data: data, encoding: .utf8)?.contains("peppercorn: \(command) failed") == true ? 1 : 0)
 }

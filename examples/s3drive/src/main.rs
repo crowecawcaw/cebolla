@@ -4,6 +4,7 @@
 //! AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
 //!     s3drive configure --bucket my-bucket [--prefix photos] [--region us-east-1] [--endpoint http://...]
 //! s3drive run
+//! s3drive watch     # print what the drive is doing, as it changes
 //! ```
 //!
 //! `configure` runs in the app; the bucket is served by the File Provider
@@ -31,6 +32,8 @@ fn configure(config: &Config, args: &[String]) -> std::result::Result<PathBuf, S
         access_key_id: var("AWS_ACCESS_KEY_ID")?,
         secret_access_key: var("AWS_SECRET_ACCESS_KEY")?,
         session_token: env::var("AWS_SESSION_TOKEN").ok(),
+        page_size: None,
+        part_size: None,
     };
     let file = settings_file(config).map_err(|e| e.to_string())?;
     let io = |e: std::io::Error| format!("{}: {e}", file.display());
@@ -54,10 +57,18 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("watch") {
+        // What an app would drive its menu bar icon from.
+        let _watcher = peppercorn::watch_status(&config, |status| println!("{status}"));
+        loop {
+            std::thread::park();
+        }
+    }
     peppercorn::run(config, |config| async move {
         let file = settings_file(&config)?;
-        // Not configured yet is a "try again later", not a broken drive.
-        let bytes = std::fs::read(&file).map_err(|e| Error::unavailable(format!("{}: {e}; run `s3drive configure`", file.display())))?;
+        // Not configured yet: nothing can work until the user does something.
+        let bytes =
+            std::fs::read(&file).map_err(|e| Error::unauthenticated(format!("{}: {e}; run `s3drive configure`", file.display())))?;
         let settings: Settings = serde_json::from_slice(&bytes).map_err(Error::other)?;
         Ok(ByPath::new(S3::new(settings), &config))
     })

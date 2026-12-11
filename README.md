@@ -46,18 +46,52 @@ Either way:
 - `read` returns any Tokio `AsyncRead`; the library reports download progress
   from the bytes that flow through it.
 - Uploads arrive as a `Content`: a local file with a known length, readable
-  more than once, with a path for SDKs that upload from disk.
+  more than once, with a path for SDKs that upload from disk. Call
+  `content.report_progress(bytes)` as parts go out and the OS's progress bar
+  and the status follow; otherwise an upload jumps from nothing to done.
 - `list` is paged. Return `Page::all(items)` if your storage is not.
 - Remote changes are found by re-listing the directories the OS has looked at
   and diffing, every `Config::poll_interval`. A `Backend` with a real change
   feed can implement `changes` instead, and one with a push channel can call
   `Notifier::changed()` to be asked right away.
+- Errors tell the OS what to do next. `Unavailable` means "retry later";
+  `Unauthenticated` and `QuotaExceeded` make it hold work back until a call
+  succeeds again, and show up in the status as needing the user's attention.
+
+## Status
+
+For the app's own UI (a menu bar icon, a sync window), any process of the
+application can ask what the mount is doing:
+
+```rust
+let status = peppercorn::status(&config);
+status.state();        // Idle, Syncing, Offline or NeedsAttention
+status.uploading();    // files, bytes_done, bytes_total (same for downloading())
+status.transfers;      // what the backend is reading or writing right now
+status.pending;        // what the OS has queued, with its error if it is stuck
+status.failures;       // per-item calls that failed and have not succeeded since
+status.problem;        // what is wrong with the backend as a whole, if anything
+status.last_checked;   // when remote changes were last looked for
+status.known;          // files, folders and bytes the OS has been shown
+
+let _watcher = peppercorn::watch_status(&config, |status| update_icon(status.state()));
+```
+
+The serving process keeps a small file up to date and these read it, so they
+are cheap and need no connection to it. `s3drive watch` prints the status as
+it changes. What it looks like, and anything specific to your storage (quota,
+account), is yours to add.
 
 ## Examples
 
 - [`examples/s3drive`](examples/s3drive): an S3 bucket as a drive, using the
-  AWS SDK. A `PathBackend`, about 200 lines. Its tests run against an
-  in-memory S3 look-alike (`cargo test -p s3drive`).
+  AWS SDK. A `PathBackend`, about 550 lines. Files above a part size (8 MiB)
+  move in parts, several at a time: multipart upload, multipart copy for
+  renames, ranged GETs for downloads (pinned to one version with If-Match),
+  so there is no 5 GiB limit. Its tests (`cargo test -p s3drive`)
+  run against a local [RustFS](https://github.com/rustfs/rustfs) server, which
+  they start and stop themselves: put the `rustfs` binary on `PATH`, at
+  `target/tools/rustfs`, or point `RUSTFS_BIN` at it.
 - [`crates/peppercorn/examples/dirfs.rs`](crates/peppercorn/examples/dirfs.rs):
   a local directory (`~/PeppercornDemo`) served as if it were remote. A
   `Backend`, with inode numbers as ids.
@@ -78,7 +112,7 @@ cargo run -p peppercorn-bundle -- \
 APP=target/S3Drive.app/Contents/MacOS/s3drive
 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... $APP configure --bucket my-bucket
 $APP run          # register, then stay running as the drive's agent
-$APP status       # domains, and whether macOS has them enabled
+$APP status       # what the drive is doing; domains, and whether macOS has them enabled
 $APP unregister
 ```
 
@@ -133,7 +167,7 @@ Design questions the interface does not answer yet:
   always writable.
 - **Names** are passed to the OS as they are: no handling of duplicates,
   case-insensitive clashes or characters an OS forbids.
-- `Error` has no quota, authentication or conflict variants.
+- `Error` has no conflict variant (it comes with write preconditions).
 
 Implementation:
 
@@ -141,17 +175,25 @@ Implementation:
   per interval. A recursive listing or a change feed for `PathBackend` would
   fix that.
 - `read` ranges are in the trait for Windows; macOS always asks for whole files.
-- Upload progress is not reported (download progress is).
+- `Status::pending` is macOS's own queue, which it refreshes at its own pace
+  and caps in size; `transfers` and `failures` are exact.
+- `watch_status` checks the status file twice a second rather than being notified.
+- The `status` command relaunches the app through LaunchServices; run in a
+  tight loop it makes macOS restart the extension. Use `peppercorn::status`.
 - State is JSON rewritten in full on every change.
 - Symlinks are not synced.
-- The S3 example uploads and copies in one request (5 GiB limit) and has only
-  been run against the in-repo fake, not against AWS.
+- The S3 example has been run against RustFS, not against AWS itself. Part
+  size and parallelism are fixed (8 MiB, 8 uploads and 6 downloads in flight
+  per file) rather than tuned to the connection. An upload cut off when the
+  extension is killed leaves its parts on S3 until a lifecycle rule removes
+  them.
 
 ## Layout
 
 - `crates/peppercorn/src/lib.rs`: public API (`Backend`, `Config`, `run`).
 - `crates/peppercorn/src/path.rs`: `PathBackend` and the `ByPath` adapter.
 - `crates/peppercorn/src/engine.rs`: platform-independent core (snapshot, change log).
+- `crates/peppercorn/src/status.rs`: the status report and the monitor that fills it in.
 - `crates/peppercorn/src/macos/`: File Provider backend; `shim.swift` is compiled by `build.rs`.
 - `crates/peppercorn-bundle`: packaging and signing.
 - `examples/s3drive`: the S3 example application.

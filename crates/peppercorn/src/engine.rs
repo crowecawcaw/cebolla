@@ -4,6 +4,7 @@
 //! re-listing and diffing against the snapshot.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use crate::status::{Counts, Direction, Monitor, Operation};
 use crate::{Backend, Change, Changes, Content, Entry, Error, ItemId, Notifier, Page, Reader, Result};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,43 @@ impl State {
         known
     }
 
+    fn find(&self, id: &ItemId) -> Option<&Entry> {
+        self.dirs.values().find_map(|children| children.get(id))
+    }
+
+    /// Path from the root, if the OS has been shown the item and its parents.
+    fn path(&self, id: &ItemId) -> Option<String> {
+        let mut names = Vec::new();
+        let mut at = id;
+        while !at.is_root() {
+            let entry = self.find(at).filter(|_| names.len() < 256)?;
+            names.push(entry.name.as_str());
+            at = &entry.parent;
+        }
+        names.reverse();
+        Some(names.join("/"))
+    }
+
+    fn child_path(&self, parent: &ItemId, name: &str) -> String {
+        match self.path(parent) {
+            Some(dir) if !dir.is_empty() => format!("{dir}/{name}"),
+            _ => name.to_string(),
+        }
+    }
+
+    fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for entry in self.dirs.values().flat_map(HashMap::values) {
+            if entry.is_dir() {
+                counts.dirs += 1;
+            } else {
+                counts.files += 1;
+                counts.bytes += entry.metadata.size;
+            }
+        }
+        counts
+    }
+
     fn append(&mut self, changes: Vec<Change>) {
         self.generation += 1;
         let generation = self.generation;
@@ -174,12 +212,24 @@ pub(crate) struct Engine {
     /// serving process freely; without this every restart would lose track of
     /// what the OS has been told, and of changes made in the meantime.
     state_file: Option<PathBuf>,
+    monitor: Arc<Monitor>,
+}
+
+/// How often an upload's progress is passed on.
+const UPLOAD_TICK: Duration = Duration::from_millis(200);
+
+/// `(bytes done, total)`, for the OS's progress bar.
+pub(crate) type ProgressFn<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
+
+/// How the status report tells items apart.
+fn key(id: &ItemId) -> String {
+    format!("id:{id}")
 }
 
 impl Engine {
     /// `state_file` is where the snapshot persists between runs; `None`
     /// keeps it in memory only.
-    pub async fn new(fs: Arc<dyn DynBackend>, state_file: Option<PathBuf>) -> Self {
+    pub async fn new(fs: Arc<dyn DynBackend>, state_file: Option<PathBuf>, monitor: Arc<Monitor>) -> Self {
         if let Some(dir) = state_file.as_deref().and_then(Path::parent) {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -194,8 +244,10 @@ impl Engine {
                 Err(_) => {} // unreachable for now; `poll` asks again
             }
         }
+        monitor.set_known(state.counts());
         Engine {
             fs,
+            monitor,
             state: Mutex::new(state),
             partial: Mutex::default(),
             mutations: AtomicU64::new(0),
@@ -210,6 +262,20 @@ impl Engine {
         if let Some(path) = &self.state_file {
             st.save(path);
         }
+        self.monitor.set_known(st.counts());
+    }
+
+    /// Report how a backend call went. `item` is what it was about.
+    fn note<T>(&self, operation: Operation, item: Option<(&str, Option<&str>)>, result: &Result<T>) {
+        match result {
+            Ok(_) => self.monitor.ok(operation, item.map(|(key, _)| key)),
+            Err(e) => self.monitor.failed(operation, item, e),
+        }
+    }
+
+    /// Where a child of `parent` is, for the status report.
+    pub fn child_path(&self, parent: &ItemId, name: &str) -> String {
+        self.state.lock().unwrap().child_path(parent, name)
     }
 
     pub fn backend(&self) -> &dyn DynBackend {
@@ -225,13 +291,17 @@ impl Engine {
         if id.is_root() {
             return Ok(Entry::new(ItemId::root(), ItemId::root(), "/", crate::Metadata::dir()));
         }
-        self.fs.stat(id).await
+        let entry = self.fs.stat(id).await;
+        self.note(Operation::Stat, None, &entry);
+        entry
     }
 
     /// One page of a directory, for the OS. The directory joins the snapshot
     /// once its last page has been handed out.
     pub async fn list(&self, dir: &ItemId, cursor: Option<String>) -> Result<Page<Entry>> {
-        let page = self.fs.list(dir, cursor.clone()).await?;
+        let page = self.fs.list(dir, cursor.clone()).await;
+        self.note(Operation::List, None, &page);
+        let page = page?;
         let seen = {
             let mut partial = self.partial.lock().unwrap();
             let mut seen = match cursor {
@@ -280,10 +350,22 @@ impl Engine {
 
     /// Download a file's contents to `dest`, reporting `(bytes done, total)`.
     pub async fn fetch(&self, id: &ItemId, dest: &Path, progress: &(dyn Fn(u64, u64) + Send + Sync)) -> Result<Entry> {
+        let result = self.download(id, dest, progress).await;
+        let path = self.state.lock().unwrap().path(id);
+        self.note(Operation::Read, Some((&key(id), path.as_deref())), &result);
+        result
+    }
+
+    async fn download(&self, id: &ItemId, dest: &Path, progress: &(dyn Fn(u64, u64) + Send + Sync)) -> Result<Entry> {
         // Metadata first: if the file changes while we read, the OS ends up
         // with newer contents than the version says and fetches again, rather
         // than older contents it believes are current.
         let entry = self.fs.stat(id).await?;
+        let transfer = self.monitor.begin(
+            Direction::Download,
+            self.child_path(&entry.parent, &entry.name),
+            entry.metadata.size,
+        );
         let mut reader = self.fs.read(id, None).await?;
         let mut out = tokio::fs::File::create(dest).await?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -295,6 +377,7 @@ impl Engine {
             }
             out.write_all(&buf[..n]).await?;
             done += n as u64;
+            transfer.progress(done);
             progress(done, entry.metadata.size.max(done));
         }
         out.flush().await?;
@@ -304,7 +387,34 @@ impl Engine {
     /// `may_exist`: the OS is replaying items it already holds (after we lost
     /// our snapshot, say), so an existing item of the same name and kind is
     /// the same item, not a conflict.
-    pub async fn create(&self, parent: &ItemId, name: &str, is_dir: bool, content: Option<&Path>, may_exist: bool) -> Result<Entry> {
+    pub async fn create(
+        &self,
+        parent: &ItemId,
+        name: &str,
+        is_dir: bool,
+        content: Option<&Path>,
+        may_exist: bool,
+        progress: ProgressFn<'_>,
+    ) -> Result<Entry> {
+        let path = self.child_path(parent, name);
+        let result = self.create_at(parent, name, is_dir, content, may_exist, &path, progress).await;
+        let operation = if is_dir { Operation::CreateDir } else { Operation::CreateFile };
+        // No id yet, and a retry will name the same parent and name.
+        self.note(operation, Some((&format!("new:{parent}/{name}"), Some(&path))), &result);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_at(
+        &self,
+        parent: &ItemId,
+        name: &str,
+        is_dir: bool,
+        content: Option<&Path>,
+        may_exist: bool,
+        path: &str,
+        progress: ProgressFn<'_>,
+    ) -> Result<Entry> {
         if may_exist {
             if let Some(existing) = self.find_child(parent, name).await.filter(|e| e.is_dir() == is_dir) {
                 self.record(&existing);
@@ -315,7 +425,11 @@ impl Engine {
             self.fs.create_dir(parent, name).await?
         } else {
             match content {
-                Some(p) => self.fs.create_file(parent, name, &Content::from_path(p).await?).await?,
+                Some(p) => {
+                    let content = Content::from_path(p).await?;
+                    let upload = self.fs.create_file(parent, name, &content);
+                    self.upload(path.to_string(), &content, progress, upload).await?
+                }
                 None => {
                     let empty = EmptyFile::new().await?;
                     self.fs.create_file(parent, name, &Content::from_path(&empty.0).await?).await?
@@ -324,6 +438,39 @@ impl Engine {
         };
         self.record(&entry);
         Ok(entry)
+    }
+
+    /// Run a backend upload, passing on the progress it reports.
+    async fn upload<T>(
+        &self,
+        path: String,
+        content: &Content,
+        progress: ProgressFn<'_>,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let total = content.len();
+        let transfer = self.monitor.begin(Direction::Upload, path, total);
+        let mut call = std::pin::pin!(call);
+        let mut tick = tokio::time::interval(UPLOAD_TICK);
+        let mut last = 0;
+        let result = loop {
+            tokio::select! {
+                result = &mut call => break result,
+                _ = tick.tick() => {
+                    let done = content.reported();
+                    if done != last {
+                        last = done;
+                        transfer.progress(done);
+                        progress(done, total);
+                    }
+                }
+            }
+        };
+        if result.is_ok() && last != total {
+            transfer.progress(total);
+            progress(total, total);
+        }
+        result
     }
 
     /// If `create` failed with `AlreadyExists`, the item that is in the way.
@@ -338,10 +485,36 @@ impl Engine {
         }
     }
 
-    pub async fn modify(&self, id: &ItemId, new_name: Option<&str>, new_parent: Option<&ItemId>, content: Option<&Path>) -> Result<Entry> {
+    pub async fn modify(
+        &self,
+        id: &ItemId,
+        new_name: Option<&str>,
+        new_parent: Option<&ItemId>,
+        content: Option<&Path>,
+        progress: ProgressFn<'_>,
+    ) -> Result<Entry> {
+        let path = self.state.lock().unwrap().path(id);
+        let result = self.modify_at(id, new_name, new_parent, content, path.as_deref(), progress).await;
+        let operation = if content.is_some() { Operation::Write } else { Operation::Rename };
+        self.note(operation, Some((&key(id), path.as_deref())), &result);
+        result
+    }
+
+    async fn modify_at(
+        &self,
+        id: &ItemId,
+        new_name: Option<&str>,
+        new_parent: Option<&ItemId>,
+        content: Option<&Path>,
+        path: Option<&str>,
+        progress: ProgressFn<'_>,
+    ) -> Result<Entry> {
         let mut entry = None;
         if let Some(p) = content {
-            entry = Some(self.fs.write(id, &Content::from_path(p).await?).await?);
+            let content = Content::from_path(p).await?;
+            let shown = path.map(str::to_string).unwrap_or_else(|| id.to_string());
+            let upload = self.fs.write(id, &content);
+            entry = Some(self.upload(shown, &content, progress, upload).await?);
         }
         if new_name.is_some() || new_parent.is_some() {
             let cur = match entry.take() {
@@ -361,10 +534,13 @@ impl Engine {
     }
 
     pub async fn remove(&self, id: &ItemId) -> Result<()> {
-        match self.fs.remove(id).await {
-            Ok(()) | Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+        let path = self.state.lock().unwrap().path(id);
+        let result = match self.fs.remove(id).await {
+            Err(Error::NotFound) => Ok(()),
+            other => other,
+        };
+        self.note(Operation::Remove, Some((&key(id), path.as_deref())), &result);
+        result?;
         let mut st = self.state.lock().unwrap();
         self.mutations.fetch_add(1, Ordering::SeqCst);
         st.dirs.remove(id);
@@ -400,22 +576,31 @@ impl Engine {
                 Ok(c) => {
                     self.state.lock().unwrap().feed_cursor = Some(c.cursor.clone());
                     // What changed before this cursor is only found by diffing, once.
-                    self.poll_diff().await;
+                    let _ = self.poll_diff().await;
                     cursor = Some(c.cursor);
                 }
                 Err(Error::Unsupported) => self.no_feed.store(true, Ordering::Relaxed),
                 Err(_) => {}
             }
         }
-        let changed = match cursor {
+        let (changed, error) = match cursor {
             Some(cursor) => self.poll_feed(cursor).await,
             None => self.poll_diff().await,
         };
+        match error {
+            Some(e) => self.monitor.failed(Operation::Poll, None, &e),
+            None => {
+                self.monitor.ok(Operation::Poll, None);
+                self.monitor.checked();
+            }
+        }
         *self.last_poll.lock().unwrap() = Some(Instant::now());
         changed
     }
 
-    async fn poll_feed(&self, mut cursor: String) -> bool {
+    /// Whether anything changed, and what went wrong if the backend could
+    /// not be asked.
+    async fn poll_feed(&self, mut cursor: String) -> (bool, Option<Error>) {
         let mut incoming = Vec::new();
         loop {
             match self.fs.changes(Some(cursor.clone())).await {
@@ -435,13 +620,13 @@ impl Engine {
                     *st = State::fresh();
                     st.feed_cursor = restart;
                     self.persist(&st);
-                    return true;
+                    return (true, None);
                 }
                 Err(Error::Unsupported) => {
                     self.state.lock().unwrap().feed_cursor = None;
                     return self.poll_diff().await;
                 }
-                Err(_) => return false, // transient: same cursor next time
+                Err(e) => return (false, Some(e)), // same cursor next time
             }
         }
 
@@ -479,21 +664,29 @@ impl Engine {
             st.feed_cursor = Some(cursor);
             self.persist(&st);
         }
-        changed
+        (changed, None)
     }
 
     /// Re-list every directory the OS knows about and log what differs.
-    async fn poll_diff(&self) -> bool {
+    async fn poll_diff(&self) -> (bool, Option<Error>) {
+        let failed: Mutex<Option<Error>> = Mutex::new(None);
         let started = self.mutations.load(Ordering::SeqCst);
         let tracked: Vec<ItemId> = self.state.lock().unwrap().dirs.keys().cloned().collect();
 
         // None = the directory itself is gone.
         let fresh: Vec<(ItemId, Option<HashMap<ItemId, Entry>>)> = stream::iter(tracked)
-            .map(|dir| async move {
-                match self.list_all(&dir).await {
-                    Ok(children) => Some((dir, Some(children))),
-                    Err(Error::NotFound) => Some((dir, None)),
-                    Err(_) => None, // transient: keep the old snapshot, try again next time
+            .map(|dir| {
+                let failed = &failed;
+                async move {
+                    match self.list_all(&dir).await {
+                        Ok(children) => Some((dir, Some(children))),
+                        Err(Error::NotFound) => Some((dir, None)),
+                        Err(e) => {
+                            // Keep the old snapshot, try again next time.
+                            *failed.lock().unwrap() = Some(e);
+                            None
+                        }
+                    }
                 }
             })
             .buffer_unordered(POLL_CONCURRENCY)
@@ -501,12 +694,13 @@ impl Engine {
             .collect()
             .await;
 
+        let failed = failed.into_inner().unwrap();
         let mut st = self.state.lock().unwrap();
         if self.mutations.load(Ordering::SeqCst) != started {
             // The OS changed something while we were listing. These listings
             // may predate that change, and diffing them would undo it in the
             // OS's eyes (a file just created would be reported deleted).
-            return false;
+            return (false, failed);
         }
         // Diff across all directories at once so a move is an update, not delete + create.
         let mut old_all: HashMap<ItemId, Entry> = HashMap::new();
@@ -531,11 +725,11 @@ impl Engine {
             }
         }
         if changes.is_empty() {
-            return false;
+            return (false, failed);
         }
         st.append(changes);
         self.persist(&st);
-        true
+        (true, failed)
     }
 
     /// Changes since `anchor`, or `None` if the anchor is not from this
@@ -603,6 +797,8 @@ mod tests {
         page_size: Option<usize>,
         feed: bool,
         lists: std::sync::atomic::AtomicUsize,
+        /// Makes `list` and `create_file` fail.
+        broken: Mutex<Option<fn() -> Error>>,
     }
 
     impl MemFs {
@@ -612,6 +808,12 @@ mod tests {
             let e = Entry::new(ItemId::new(id), parent.clone(), name, meta);
             self.journal.lock().unwrap().push(Change::Updated(e.clone()));
             self.items.lock().unwrap().insert(e.id.clone(), (e, data.to_vec()));
+        }
+        fn check(&self) -> Result<()> {
+            match *self.broken.lock().unwrap() {
+                Some(error) => Err(error()),
+                None => Ok(()),
+            }
         }
         fn del(&self, id: &str) {
             self.items.lock().unwrap().remove(&ItemId::new(id));
@@ -625,6 +827,7 @@ mod tests {
         }
         async fn list(&self, dir: &ItemId, cursor: Option<String>) -> Result<Page<Entry>> {
             self.lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.check()?;
             let m = self.items.lock().unwrap();
             if !dir.is_root() && !m.contains_key(dir) {
                 return Err(Error::NotFound);
@@ -648,6 +851,7 @@ mod tests {
             Ok(Box::pin(std::io::Cursor::new(data)))
         }
         async fn create_file(&self, parent: &ItemId, name: &str, content: &Content) -> Result<Entry> {
+            self.check()?;
             let data = tokio::fs::read(content.path()).await?;
             assert_eq!(data.len() as u64, content.len());
             self.put(name, parent, name, Kind::File, &data);
@@ -705,7 +909,7 @@ mod tests {
         fs.put("d", &root, "docs", Kind::Dir, b"");
         fs.put("a", &root, "a.txt", Kind::File, b"one");
         fs.put("b", &ItemId::new("d"), "b.txt", Kind::File, b"two");
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
 
         assert_eq!(engine.list(&root, None).await.unwrap().items.len(), 2);
         engine.list(&ItemId::new("d"), None).await.unwrap();
@@ -728,7 +932,7 @@ mod tests {
         // Changes made through the engine are not echoed back.
         let a1 = engine.anchor();
         engine.remove(&ItemId::new("a")).await.unwrap();
-        engine.create(&root, "local.txt", false, None, false).await.unwrap();
+        engine.create(&root, "local.txt", false, None, false, &|_, _| {}).await.unwrap();
         assert!(engine.changes_since(&a1).await.unwrap().changes.is_empty());
 
         // Anchors from another snapshot are rejected.
@@ -759,7 +963,7 @@ mod tests {
             ..Default::default()
         });
         fs.put("a", &ItemId::root(), "a.txt", Kind::File, b"one");
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
         engine.list(&ItemId::root(), None).await.unwrap();
         let anchor = engine.anchor();
         engine.state.lock().unwrap().feed_cursor = Some("expired".into());
@@ -781,7 +985,7 @@ mod tests {
         for name in ["a", "b", "c", "d", "e"] {
             fs.put(name, &root, name, Kind::File, b"x");
         }
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
         let anchor = engine.anchor();
         let mut cursor = None;
         let mut seen = 0;
@@ -810,7 +1014,7 @@ mod tests {
         for name in ["a", "b", "c", "d"] {
             fs.put(name, &root, name, Kind::File, b"x");
         }
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
         let anchor = engine.anchor();
         let first = engine.list(&root, None).await.unwrap();
         // A second enumeration runs to completion in between.
@@ -834,7 +1038,7 @@ mod tests {
             (Entry::new(ItemId::new("a"), ItemId::root(), "a.txt", meta), b"one".to_vec())
         };
         fs.items.lock().unwrap().insert(ItemId::new("a"), versioned(10));
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
         engine.list(&root, None).await.unwrap();
         let anchor = engine.anchor();
         fs.items.lock().unwrap().insert(ItemId::new("a"), versioned(11));
@@ -845,7 +1049,7 @@ mod tests {
     async fn fetch_reports_progress() {
         let fs = Arc::new(MemFs::default());
         fs.put("a", &ItemId::root(), "a.bin", Kind::File, &vec![7u8; 600_000]);
-        let engine = Engine::new(Arc::new(fs.clone()), None).await;
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
         let dest = std::env::temp_dir().join(format!("peppercorn-fetch-{}", std::process::id()));
         let last = Mutex::new((0, 0));
         let entry = engine
@@ -867,7 +1071,7 @@ mod tests {
         fs.put("a", &root, "a.txt", Kind::File, b"one");
         fs.put("b", &root, "b.txt", Kind::File, b"two");
 
-        let engine = Engine::new(Arc::new(fs.clone()), Some(file.clone())).await;
+        let engine = Engine::new(Arc::new(fs.clone()), Some(file.clone()), Monitor::in_memory()).await;
         engine.list(&root, None).await.unwrap();
         let anchor = engine.anchor();
         drop(engine);
@@ -876,9 +1080,103 @@ mod tests {
         fs.put("c", &root, "c.txt", Kind::File, b"new");
         fs.del("b");
 
-        let engine = Engine::new(Arc::new(fs.clone()), Some(file.clone())).await;
+        let engine = Engine::new(Arc::new(fs.clone()), Some(file.clone()), Monitor::in_memory()).await;
         let cs = engine.changes_since(&anchor).await.expect("anchor still valid after restart");
         assert_eq!(ids(&cs), (strs(&["c"]), strs(&["b"])));
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[tokio::test]
+    async fn status_follows_transfers_and_failures() {
+        use crate::{ErrorKind, SyncState};
+        let fs = Arc::new(MemFs::default());
+        let root = ItemId::root();
+        fs.put("d", &root, "docs", Kind::Dir, b"");
+        fs.put("b", &ItemId::new("d"), "b.txt", Kind::File, &[7u8; 1000]);
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
+        let status = || engine.monitor.status();
+        engine.list(&root, None).await.unwrap();
+        engine.list(&ItemId::new("d"), None).await.unwrap();
+        assert_eq!((status().known.files, status().known.dirs, status().known.bytes), (1, 1, 1000));
+
+        // A download shows up, with its path, while it runs.
+        let dest = std::env::temp_dir().join(format!("peppercorn-status-fetch-{}", std::process::id()));
+        let during = Mutex::new(None);
+        let watch = |_done: u64, _total: u64| *during.lock().unwrap() = Some(status());
+        engine.fetch(&ItemId::new("b"), &dest, &watch).await.unwrap();
+        let _ = std::fs::remove_file(&dest);
+        let during = during.into_inner().unwrap().expect("progress was reported");
+        assert_eq!(during.state(), SyncState::Syncing);
+        assert_eq!(during.transfers[0].path, "docs/b.txt");
+        assert_eq!((during.downloading().bytes_done, during.downloading().bytes_total), (1000, 1000));
+        assert_eq!(status().state(), SyncState::Idle);
+
+        // The backend goes away: polls and uploads fail.
+        *fs.broken.lock().unwrap() = Some(|| Error::unavailable("no network"));
+        engine.changes_since(&engine.anchor()).await;
+        assert_eq!(status().state(), SyncState::Offline);
+        assert!(status().last_checked.is_none());
+        assert!(engine
+            .create(&ItemId::new("d"), "new.txt", false, None, false, &|_, _| {})
+            .await
+            .is_err());
+        let failure = status().failures.pop().expect("the failed upload is listed");
+        assert_eq!(
+            (failure.path.as_deref(), failure.kind),
+            (Some("docs/new.txt"), ErrorKind::Unavailable)
+        );
+
+        // It comes back: the retry clears the failure, the poll the problem.
+        *fs.broken.lock().unwrap() = None;
+        engine
+            .create(&ItemId::new("d"), "new.txt", false, None, false, &|_, _| {})
+            .await
+            .unwrap();
+        engine.changes_since(&engine.anchor()).await;
+        assert!(status().failures.is_empty());
+        assert_eq!(status().state(), SyncState::Idle);
+        assert!(status().last_checked.is_some());
+    }
+
+    #[tokio::test]
+    async fn uploads_pass_on_the_progress_the_backend_reports() {
+        /// Uploads in four steps, reporting each.
+        struct Slow;
+        impl Backend for Slow {
+            async fn stat(&self, _: &ItemId) -> Result<Entry> {
+                Err(Error::NotFound)
+            }
+            async fn list(&self, _: &ItemId, _: Option<String>) -> Result<Page<Entry>> {
+                Ok(Page::all(vec![]))
+            }
+            async fn read(&self, _: &ItemId, _: Option<Range<u64>>) -> Result<Reader> {
+                Err(Error::NotFound)
+            }
+            async fn create_file(&self, parent: &ItemId, name: &str, content: &Content) -> Result<Entry> {
+                for step in 1..=4 {
+                    tokio::time::sleep(UPLOAD_TICK * 2).await;
+                    content.report_progress(content.len() * step / 4);
+                }
+                Ok(Entry::new(ItemId::new(name), parent.clone(), name, Metadata::file(content.len())))
+            }
+        }
+        let engine = Engine::new(Arc::new(Slow), None, Monitor::in_memory()).await;
+        let file = std::env::temp_dir().join(format!("peppercorn-upload-{}", std::process::id()));
+        std::fs::write(&file, [1u8; 400]).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let during = Mutex::new(Vec::new());
+        let report = |done: u64, total: u64| {
+            seen.lock().unwrap().push((done, total));
+            during.lock().unwrap().push(engine.monitor.status().uploading());
+        };
+        engine
+            .create(&ItemId::root(), "a.bin", false, Some(&file), false, &report)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(*seen.lock().unwrap(), [(100, 400), (200, 400), (300, 400), (400, 400)]);
+        let during = during.lock().unwrap();
+        assert_eq!((during[1].bytes_done, during[1].bytes_total), (200, 400));
+        assert_eq!(engine.monitor.status().uploading().files, 0);
     }
 }

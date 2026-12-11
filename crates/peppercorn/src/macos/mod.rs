@@ -6,9 +6,10 @@
 //! reply comes back through a callback.
 
 use crate::engine::{DynBackend, Engine};
-use crate::{Change, Config, Entry, Error, ItemId, Notifier, Result};
+use crate::status::{Direction, Monitor, Operation, Pending};
+use crate::{Change, Config, Entry, Error, ErrorKind, ItemId, Notifier, Result};
 use futures_util::FutureExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -17,9 +18,9 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{oneshot, OnceCell};
 
@@ -29,9 +30,13 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static FACTORY: OnceLock<Factory> = OnceLock::new();
 static ENGINE: OnceCell<Arc<Engine>> = OnceCell::const_new();
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static MONITOR: OnceLock<Arc<Monitor>> = OnceLock::new();
+/// How long to wait before trying again to build a backend that failed to start.
+const RESTART_EVERY: Duration = Duration::from_secs(10);
 
 extern "C" {
     fn peppercorn_shim_signal();
+    fn peppercorn_shim_resolved(kind: c_int);
     fn peppercorn_shim_log(msg: *const c_char);
     fn peppercorn_shim_shared_dir() -> *mut c_char;
     fn peppercorn_shim_host(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char, poll_seconds: f64) -> c_int;
@@ -51,6 +56,23 @@ fn signal() {
     unsafe { peppercorn_shim_signal() }
 }
 
+/// The serving process's status, published for the app to read.
+fn monitor() -> &'static Arc<Monitor> {
+    MONITOR.get_or_init(|| {
+        let config = CONFIG.get().expect("config is set before the extension starts");
+        // The system holds work back after these errors; tell it they are over.
+        Monitor::open(Some(config.state_dir().join("status.json")), |kind| {
+            let code = match kind {
+                ErrorKind::Unauthenticated => 0,
+                ErrorKind::QuotaExceeded => 1,
+                ErrorKind::Unavailable => 2,
+                _ => 3,
+            };
+            unsafe { peppercorn_shim_resolved(code) }
+        })
+    })
+}
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -63,6 +85,12 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 /// The bundle's app group container.
 pub(crate) fn shared_dir() -> Result<PathBuf> {
+    // Asked for often (every status read), and each lookup is a round trip
+    // to a system service.
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = FOUND.get() {
+        return Ok(path.clone());
+    }
     let raw = unsafe { peppercorn_shim_shared_dir() };
     if raw.is_null() {
         return Err(Error::other(
@@ -71,7 +99,7 @@ pub(crate) fn shared_dir() -> Result<PathBuf> {
     }
     let path = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
     unsafe { free(raw.cast()) };
-    Ok(PathBuf::from(path))
+    Ok(FOUND.get_or_init(|| PathBuf::from(path)).clone())
 }
 
 pub(crate) fn run(config: Config, factory: Factory) -> ! {
@@ -98,6 +126,9 @@ pub(crate) fn run(config: Config, factory: Factory) -> ! {
         eprintln!("File Provider extension. Build one with `peppercorn-bundle`, then run the copy inside it.");
         std::process::exit(2)
     }
+    if cmd == "status" && std::env::var_os("PEPPERCORN_RELAUNCHED").is_none() {
+        print!("{}", crate::status(CONFIG.get().expect("set above")));
+    }
     if cmd == "unregister" {
         // The snapshot describes what this domain's copy on disk has been
         // shown; a domain registered later starts from nothing.
@@ -116,10 +147,17 @@ async fn engine() -> Result<Arc<Engine>> {
             let factory = FACTORY.get().ok_or_else(|| Error::other("not running as the extension"))?;
             let fs = factory().await.map_err(|e| {
                 log(&format!("peppercorn: backend failed to start: {e}"));
-                Error::Unavailable(format!("backend failed to start: {e}"))
+                monitor().failed(Operation::Start, None, &e);
+                restart_later();
+                match e {
+                    // The system shows these differently, and waits to be told they are over.
+                    Error::Unauthenticated(_) | Error::QuotaExceeded => e,
+                    e => Error::Unavailable(format!("backend failed to start: {e}")),
+                }
             })?;
+            monitor().ok(Operation::Start, None);
             let config = CONFIG.get().expect("config is set before the extension starts");
-            let engine = Arc::new(Engine::new(fs, Some(config.state_dir().join("snapshot.json"))).await);
+            let engine = Arc::new(Engine::new(fs, Some(config.state_dir().join("snapshot.json")), monitor().clone()).await);
 
             // Have the system ask for changes now: this catches up on whatever
             // happened while we were not running, and if our snapshot was lost it
@@ -143,6 +181,29 @@ async fn engine() -> Result<Arc<Engine>> {
         })
         .await?;
     Ok(engine.clone())
+}
+
+/// The system stops calling after some errors (not signed in, say) until it
+/// hears they are resolved, so a backend that failed to start cannot wait
+/// for the next call to try again.
+fn restart_later() {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    // Spelled out so that `engine`'s future does not contain itself.
+    fn start() -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { engine().await.is_ok() })
+    }
+    if WAITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(RESTART_EVERY).await;
+            if start().await {
+                break;
+            }
+        }
+        WAITING.store(false, Ordering::SeqCst);
+    });
 }
 
 #[derive(Serialize)]
@@ -192,13 +253,15 @@ struct WireError {
 
 impl From<Error> for WireError {
     fn from(e: Error) -> Self {
-        let kind = match &e {
-            Error::NotFound => "not_found",
-            Error::AlreadyExists => "already_exists",
-            Error::PermissionDenied => "permission_denied",
-            Error::Unsupported => "unsupported",
-            Error::Unavailable(_) => "unavailable",
-            Error::CursorExpired | Error::Other(_) => "other",
+        let kind = match e.kind() {
+            ErrorKind::NotFound => "not_found",
+            ErrorKind::AlreadyExists => "already_exists",
+            ErrorKind::PermissionDenied => "permission_denied",
+            ErrorKind::Unsupported => "unsupported",
+            ErrorKind::Unavailable => "unavailable",
+            ErrorKind::Unauthenticated => "unauthenticated",
+            ErrorKind::QuotaExceeded => "quota_exceeded",
+            ErrorKind::CursorExpired | ErrorKind::Other => "other",
         };
         WireError {
             kind,
@@ -269,7 +332,7 @@ async fn dispatch(method: &str, args: &Value, progress: &(dyn Fn(u64, u64) + Sen
             let is_dir = args.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
             let may_exist = args.get("may_exist").and_then(Value::as_bool).unwrap_or(false);
             match engine
-                .create(&parent, name, is_dir, str_arg(args, "content").map(Path::new), may_exist)
+                .create(&parent, name, is_dir, str_arg(args, "content").map(Path::new), may_exist, progress)
                 .await
             {
                 Ok(e) => item(e),
@@ -294,6 +357,7 @@ async fn dispatch(method: &str, args: &Value, progress: &(dyn Fn(u64, u64) + Sen
                         str_arg(args, "name"),
                         new_parent.as_ref(),
                         str_arg(args, "content").map(Path::new),
+                        progress,
                     )
                     .await?,
             )
@@ -383,4 +447,49 @@ pub extern "C" fn peppercorn_cancel(request: u64) {
     if let Some(sender) = sender {
         let _ = sender.send(());
     }
+}
+
+#[derive(Deserialize)]
+struct WirePending {
+    parent: String,
+    name: String,
+    size: u64,
+    upload: bool,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WirePendingSet {
+    items: Vec<WirePending>,
+    truncated: bool,
+}
+
+/// The shim read the system's queue of items waiting to sync.
+#[no_mangle]
+pub unsafe extern "C" fn peppercorn_pending(json: *const c_char) {
+    let Ok(set) = serde_json::from_slice::<WirePendingSet>(CStr::from_ptr(json).to_bytes()) else {
+        return;
+    };
+    let engine = ENGINE.get();
+    let pending = set
+        .items
+        .into_iter()
+        .map(|item| {
+            let parent = if item.parent.is_empty() {
+                ItemId::root()
+            } else {
+                ItemId::new(item.parent)
+            };
+            Pending {
+                path: match engine {
+                    Some(engine) => engine.child_path(&parent, &item.name),
+                    None => item.name,
+                },
+                direction: if item.upload { Direction::Upload } else { Direction::Download },
+                size: item.size,
+                error: item.error,
+            }
+        })
+        .collect();
+    monitor().set_pending(pending, set.truncated);
 }

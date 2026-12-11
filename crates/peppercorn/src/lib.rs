@@ -27,9 +27,24 @@ mod engine;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod path;
+mod status;
+
+pub use status::{Counts, Direction, Failure, Operation, Pending, Progress, Status, StatusWatcher, SyncState, Transfer};
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, future::Future, io, ops::Range, path::Path, path::PathBuf, pin::Pin, sync::Arc, time::Duration, time::SystemTime};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    ops::Range,
+    path::Path,
+    path::PathBuf,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
+    time::Duration,
+    time::SystemTime,
+};
 use tokio::io::AsyncRead;
 
 /// Opaque, backend-chosen identifier for a file or directory.
@@ -172,13 +187,29 @@ pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub struct Content {
     path: PathBuf,
     len: u64,
+    uploaded: Arc<AtomicU64>,
 }
 
 impl Content {
     pub async fn from_path(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let len = tokio::fs::metadata(&path).await?.len();
-        Ok(Content { path, len })
+        Ok(Content {
+            path,
+            len,
+            uploaded: Arc::default(),
+        })
+    }
+
+    /// Say how many bytes have reached the backend so far. Optional; the
+    /// OS's progress bar and [`Status`] show it. Without it an upload goes
+    /// from nothing to done when the call returns. May go down (a retry).
+    pub fn report_progress(&self, bytes_done: u64) {
+        self.uploaded.store(bytes_done.min(self.len), Ordering::Relaxed);
+    }
+
+    pub(crate) fn reported(&self) -> u64 {
+        self.uploaded.load(Ordering::Relaxed)
     }
     pub fn len(&self) -> u64 {
         self.len
@@ -223,6 +254,13 @@ pub enum Error {
     Unsupported,
     /// Temporary failure (offline, rate limited...). The OS will retry later.
     Unavailable(String),
+    /// The account's credentials are missing, expired or revoked: nothing
+    /// will work until the user signs in again. The OS holds its work back
+    /// and resumes once a call succeeds.
+    Unauthenticated(String),
+    /// The account is out of space. Downloads keep working; the OS holds
+    /// uploads back until one succeeds.
+    QuotaExceeded,
     /// A [`Backend::changes`] cursor is too old; everything is re-synced.
     CursorExpired,
     Other(Box<dyn std::error::Error + Send + Sync>),
@@ -230,12 +268,43 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Which [`Error`] it was, without the payload: what [`Status`] reports.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    Unsupported,
+    Unavailable,
+    Unauthenticated,
+    QuotaExceeded,
+    CursorExpired,
+    Other,
+}
+
 impl Error {
     pub fn other(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Error::Other(e.into())
     }
     pub fn unavailable(e: impl fmt::Display) -> Self {
         Error::Unavailable(e.to_string())
+    }
+    pub fn unauthenticated(e: impl fmt::Display) -> Self {
+        Error::Unauthenticated(e.to_string())
+    }
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Error::NotFound => ErrorKind::NotFound,
+            Error::AlreadyExists => ErrorKind::AlreadyExists,
+            Error::PermissionDenied => ErrorKind::PermissionDenied,
+            Error::Unsupported => ErrorKind::Unsupported,
+            Error::Unavailable(_) => ErrorKind::Unavailable,
+            Error::Unauthenticated(_) => ErrorKind::Unauthenticated,
+            Error::QuotaExceeded => ErrorKind::QuotaExceeded,
+            Error::CursorExpired => ErrorKind::CursorExpired,
+            Error::Other(_) => ErrorKind::Other,
+        }
     }
 }
 
@@ -247,6 +316,8 @@ impl fmt::Display for Error {
             Error::PermissionDenied => f.write_str("permission denied"),
             Error::Unsupported => f.write_str("operation not supported"),
             Error::Unavailable(m) => write!(f, "temporarily unavailable: {m}"),
+            Error::Unauthenticated(m) => write!(f, "not signed in: {m}"),
+            Error::QuotaExceeded => f.write_str("out of storage space"),
             Error::CursorExpired => f.write_str("change cursor expired"),
             Error::Other(e) => write!(f, "{e}"),
         }
@@ -422,6 +493,26 @@ impl Config {
         };
         base.join("peppercorn").join(self.dir_name())
     }
+}
+
+/// What the mount is doing right now: transfers in flight, what the OS has
+/// queued, what failed, and whether the backend is reachable.
+///
+/// Works from any process of the application, not just the one serving
+/// files: on macOS the backend runs in the File Provider extension, and this
+/// is how the app (a menu bar item, a settings window) finds out how it is
+/// doing. It reads a small file the serving process keeps up to date, so it
+/// is cheap to call. Before the mount has ever been served it returns an
+/// empty `Status`.
+pub fn status(config: &Config) -> Status {
+    status::read(config)
+}
+
+/// Call `on_change` with the current [`Status`], and again whenever it
+/// changes, from a background thread, until the returned watcher is dropped.
+/// Changes are noticed within about half a second.
+pub fn watch_status(config: &Config, on_change: impl FnMut(Status) + Send + 'static) -> StatusWatcher {
+    status::watch(config, on_change)
 }
 
 /// Entry point: call this from `main` and nothing else after it.
