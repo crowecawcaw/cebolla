@@ -548,10 +548,12 @@ mod tests {
     use crate::{status::Monitor, Backend, Content, Metadata, Page, Reader};
     use std::{ops::Range, sync::Mutex};
 
-    struct Store(Arc<Mutex<Vec<u8>>>);
+    struct Store(Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<ItemId>>>);
     impl Backend for Store {
         async fn stat(&self, id: &ItemId) -> crate::Result<Entry> {
-            Ok(if id.as_str() == "dir" {
+            Ok(if id.as_str() == "tmp" {
+                Entry::new(id.clone(), ItemId::root(), "save.tmp", Metadata::file(0))
+            } else if id.as_str() == "dir" {
                 Entry::new(id.clone(), ItemId::root(), "folder", Metadata::dir())
             } else {
                 Entry::new(
@@ -579,6 +581,10 @@ mod tests {
                 data[range.start as usize..range.end as usize].to_vec(),
             )))
         }
+        async fn remove(&self, id: &ItemId) -> crate::Result<()> {
+            self.1.lock().unwrap().push(id.clone());
+            Err(Error::PermissionDenied)
+        }
         async fn write(&self, id: &ItemId, content: &Content) -> crate::Result<Entry> {
             if content.len() > 6 {
                 return Err(Error::QuotaExceeded);
@@ -590,11 +596,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_replacement_keeps_source_and_only_cleans_up_after_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = Arc::new(Mutex::new(b"old".to_vec()));
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let store = Store(data.clone(), removed.clone());
+        let engine = runtime.block_on(Engine::new(Arc::new(store), None, Monitor::in_memory()));
+        let mut fs = Files::new(runtime.handle().clone(), Arc::new(OnceLock::from(engine)), dir.path().into());
+        let ino = fs.inode(&ItemId::new("tmp"));
+        let src = fs.stat(ino).unwrap();
+        let target = fs.inode(&ItemId::new("file"));
+        let dst = fs.stat(target).unwrap();
+        let edit = fs.stage(ino, true).unwrap();
+        edit.file.as_file().write_all_at(b"new text", 0).unwrap();
+        edit.dirty = true;
+        edit.writers = 1;
+        assert_eq!(fs.replace_file(&src, &dst), Err(libc::EDQUOT));
+        assert_eq!(*data.lock().unwrap(), b"old");
+        assert!(removed.lock().unwrap().is_empty());
+        assert_eq!(fs.bytes(ino, 0, 8).unwrap(), b"new text");
+        fs.resize(ino, 3).unwrap();
+        assert_eq!(fs.replace_file(&src, &dst), Err(libc::EACCES));
+        assert_eq!(*data.lock().unwrap(), b"new");
+        assert_eq!(removed.lock().unwrap().as_slice(), std::slice::from_ref(&src.id));
+        assert_eq!(fs.id(ino).unwrap(), &src.id);
+        assert!(fs.edits[&ino].dirty);
+    }
+
+    #[test]
     fn paged_listing_and_shared_staged_edits() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let data = Arc::new(Mutex::new(b"abcdef".to_vec()));
-        let engine = runtime.block_on(Engine::new(Arc::new(Store(data.clone())), None, Monitor::in_memory()));
+        let engine = runtime.block_on(Engine::new(
+            Arc::new(Store(data.clone(), Arc::default())),
+            None,
+            Monitor::in_memory(),
+        ));
         let mut fs = Files::new(runtime.handle().clone(), Arc::new(OnceLock::from(engine)), dir.path().into());
         let root = fs.listing(1).unwrap();
         let folder = root[2].0;

@@ -186,10 +186,16 @@ let root = config.sync_root();
   upload returns an error and leaves the edit staged. On orderly shutdown
   Cebolla prints the recovery path for dirty files. There is no automatic
   replay on restart or conflict resolution for concurrent remote edits.
+- Editors can save by renaming a temporary file over an existing file.
+  Cebolla uploads the new contents to the existing document, preserving its
+  remote ID, then removes the temporary item. These are separate operations.
+  If upload fails, Cebolla leaves the source alone. The backend determines
+  whether a failed write can partially change the destination. If cleanup
+  fails, the save reports an error and both files may remain. A destination
+  with a staged edit is busy. Directory replacement is unsupported.
 - This is a cloud storage view with UTF-8 names and owner-only permissions.
   Links, chmod, ownership changes and persisted timestamp edits are unsupported.
-  Renaming onto an existing destination fails, which affects editors that
-  save by replacing a file. Close writers before deleting files. Directory
+  Close writers before deleting files. Directory
   removal checks for children before calling the recursive backend delete.
   That check cannot exclude concurrent remote creates.
 
@@ -263,6 +269,11 @@ $BIN status
 open -n -W "$APP" --args stop
 open -n -W "$APP" --args unregister
 ```
+
+To exercise Foundation atomic saves on a signed, running dirfs mount, run
+`swift crates/cebolla/tests/editor-save.swift "$MOUNT" "$HOME/CebollaDemo"`.
+The script checks that all three versions arrive in the backing directory.
+CI tests the Rust contents-change handler separately from OS registration.
 
 macOS stops the extension when idle. Cebolla wakes it every `poll_interval`
 to look for remote changes. Persistent mode requires

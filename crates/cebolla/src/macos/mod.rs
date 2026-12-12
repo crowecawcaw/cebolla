@@ -354,6 +354,15 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 async fn dispatch(method: &str, args: &Value, progress: &(dyn Fn(u64, u64) + Send + Sync)) -> std::result::Result<Value, WireError> {
     let engine = engine().await?;
+    dispatch_with(&engine, method, args, progress).await
+}
+
+async fn dispatch_with(
+    engine: &Engine,
+    method: &str,
+    args: &Value,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> std::result::Result<Value, WireError> {
     let item = |e: Entry| serde_json::to_value(wire(&e)).unwrap();
     Ok(match method {
         "init" => json!({}),
@@ -545,4 +554,58 @@ pub unsafe extern "C" fn cebolla_pending(json: *const c_char) {
         })
         .collect();
     monitor().set_pending(pending, set.truncated);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Backend, Content, Metadata, Page, Reader};
+
+    struct Document(Mutex<Vec<u8>>);
+
+    impl Backend for Document {
+        async fn stat(&self, id: &ItemId) -> Result<Entry> {
+            assert_eq!(id.as_str(), "doc");
+            Ok(Entry::new(
+                id.clone(),
+                ItemId::root(),
+                "document.txt",
+                Metadata::file(self.0.lock().unwrap().len() as u64),
+            ))
+        }
+        async fn list(&self, _: &ItemId, _: Option<String>) -> Result<Page<Entry>> {
+            Ok(Page::all(vec![self.stat(&ItemId::new("doc")).await?]))
+        }
+        async fn read(&self, _: &ItemId, _: Option<std::ops::Range<u64>>) -> Result<Reader> {
+            Ok(Box::pin(std::io::Cursor::new(self.0.lock().unwrap().clone())))
+        }
+        async fn write(&self, id: &ItemId, content: &Content) -> Result<Entry> {
+            let bytes = tokio::fs::read(content.path()).await?;
+            *self.0.lock().unwrap() = bytes;
+            self.stat(id).await
+        }
+    }
+
+    // The CI host lacks a signed domain. Use Foundation's atomic save, then
+    // deliver the contents change that modifyItem sends over the wire.
+    #[tokio::test]
+    async fn editor_save_updates_existing_document() {
+        let result = std::process::Command::new("swift")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor-save.swift"))
+            .arg(std::env::temp_dir())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let path = PathBuf::from(String::from_utf8(result.stdout).unwrap().trim());
+        let doc = Arc::new(Document(Mutex::new(b"original".to_vec())));
+        let engine = Engine::new(doc.clone(), None, Monitor::in_memory()).await;
+        let args = json!({"id":"doc","content":path});
+        let response = dispatch_with(&engine, "modify", &args, &|_, _| {})
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(response["id"], "doc");
+        assert_eq!(*doc.0.lock().unwrap(), b"second save");
+    }
 }
