@@ -308,6 +308,63 @@ impl S3 {
     }
 }
 
+impl S3 {
+    /// Pin the first GET to the quoted ETag from a prior HEAD, when supplied.
+    pub async fn read_if_match(&self, etag: Option<String>, path: &str, range: Option<Range<u64>>) -> Result<Reader> {
+        let key = self.key(path);
+        let start = range.as_ref().map_or(0, |r| r.start);
+        let wanted_end = range.as_ref().map_or(u64::MAX, |r| r.end);
+        if start >= wanted_end {
+            return Ok(Box::pin(tokio::io::empty()));
+        }
+        // The first part says how big the object is, and which version.
+        let part = self.part_size;
+        let first_end = wanted_end.min(start.saturating_add(part));
+        let request = self.client.get_object().bucket(&self.bucket).key(&key).set_if_match(etag);
+        let first = match request.range(format!("bytes={}-{}", start, first_end - 1)).send().await {
+            Ok(first) => first,
+            // A range starting at or past the end: an empty object, or reading past the end.
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 416) => {
+                return Ok(Box::pin(tokio::io::empty()));
+            }
+            Err(e) => return Err(sdk(e)),
+        };
+        let size = first
+            .content_range()
+            .and_then(|r| r.rsplit_once('/'))
+            .and_then(|(_, total)| total.parse::<u64>().ok())
+            .ok_or_else(|| Error::other("no Content-Range in a ranged GET"))?;
+        let end = wanted_end.min(size);
+        let etag = first.e_tag().map(str::to_string);
+        let head = first.body.into_async_read();
+        if first_end >= end {
+            return Ok(Box::pin(head));
+        }
+        // The rest in parallel, handed on in order. Each part must come from
+        // the same version as the first, or the file would be a mix of two.
+        let (client, bucket) = (self.client.clone(), self.bucket.clone());
+        let ranges = (first_end..end)
+            .step_by(part as usize)
+            .map(move |from| from..(from + part).min(end));
+        let rest = stream::iter(ranges)
+            .map(move |range| {
+                let request = client
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(&key)
+                    .range(format!("bytes={}-{}", range.start, range.end - 1))
+                    .set_if_match(etag.clone());
+                async move {
+                    let out = request.send().await.map_err(|e| io::Error::other(sdk(e)))?;
+                    let bytes = out.body.collect().await.map_err(io::Error::other)?;
+                    Ok::<_, io::Error>(bytes.into_bytes())
+                }
+            })
+            .buffered(DOWNLOAD_PARALLEL);
+        Ok(Box::pin(head.chain(tokio_util::io::StreamReader::new(rest))))
+    }
+}
+
 impl PathBackend for S3 {
     async fn stat(&self, path: &str) -> Result<Metadata> {
         match self.client.head_object().bucket(&self.bucket).key(self.key(path)).send().await {
@@ -366,57 +423,7 @@ impl PathBackend for S3 {
     }
 
     async fn read(&self, path: &str, range: Option<Range<u64>>) -> Result<Reader> {
-        let key = self.key(path);
-        let start = range.as_ref().map_or(0, |r| r.start);
-        let wanted_end = range.as_ref().map_or(u64::MAX, |r| r.end);
-        if start >= wanted_end {
-            return Ok(Box::pin(tokio::io::empty()));
-        }
-        // The first part says how big the object is, and which version.
-        let part = self.part_size;
-        let first_end = wanted_end.min(start.saturating_add(part));
-        let request = self.client.get_object().bucket(&self.bucket).key(&key);
-        let first = match request.range(format!("bytes={}-{}", start, first_end - 1)).send().await {
-            Ok(first) => first,
-            // A range starting at or past the end: an empty object, or reading past the end.
-            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 416) => {
-                return Ok(Box::pin(tokio::io::empty()));
-            }
-            Err(e) => return Err(sdk(e)),
-        };
-        let size = first
-            .content_range()
-            .and_then(|r| r.rsplit_once('/'))
-            .and_then(|(_, total)| total.parse::<u64>().ok())
-            .ok_or_else(|| Error::other("no Content-Range in a ranged GET"))?;
-        let end = wanted_end.min(size);
-        let etag = first.e_tag().map(str::to_string);
-        let head = first.body.into_async_read();
-        if first_end >= end {
-            return Ok(Box::pin(head));
-        }
-        // The rest in parallel, handed on in order. Each part must come from
-        // the same version as the first, or the file would be a mix of two.
-        let (client, bucket) = (self.client.clone(), self.bucket.clone());
-        let ranges = (first_end..end)
-            .step_by(part as usize)
-            .map(move |from| from..(from + part).min(end));
-        let rest = stream::iter(ranges)
-            .map(move |range| {
-                let request = client
-                    .get_object()
-                    .bucket(&bucket)
-                    .key(&key)
-                    .range(format!("bytes={}-{}", range.start, range.end - 1))
-                    .set_if_match(etag.clone());
-                async move {
-                    let out = request.send().await.map_err(|e| io::Error::other(sdk(e)))?;
-                    let bytes = out.body.collect().await.map_err(io::Error::other)?;
-                    Ok::<_, io::Error>(bytes.into_bytes())
-                }
-            })
-            .buffered(DOWNLOAD_PARALLEL);
-        Ok(Box::pin(head.chain(tokio_util::io::StreamReader::new(rest))))
+        self.read_if_match(None, path, range).await
     }
 
     async fn create_dir(&self, path: &str) -> Result<Metadata> {
