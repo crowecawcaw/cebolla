@@ -130,10 +130,22 @@ account), is yours to add.
 
 ## Examples
 
-Both examples accept `start` to serve in the foreground, `start --persistent`
+All examples accept `start` to serve in the foreground, `start --persistent`
 to keep serving after exit, `status`, `stop` and `unregister`. The examples
 own these commands. The library handles only its OS launch arguments.
 
+The network examples store credentials in plain text in `Config::shared_dir()`.
+Use disposable credentials and test data. Stop the worker before changing
+settings. On macOS follow the [bundle instructions](#macos) with the
+example's binary name and a distinct bundle ID. Run `configure` using the
+bundled executable and launch domain commands through `open`.
+
+- [Cached S3](examples/s3drive-cached) adds a versioned disk cache to the
+  S3 backend. Try it to see range reads, concurrent downloads and eviction.
+- [HTTP Drive](examples/httpdrive) pairs a stable-ID `Backend` with an
+  Axum server. Try it to see two clients sync through a change feed.
+- [GitHub Drive](examples/githubdrive) exposes a branch through `ByPath`.
+  Browse a public repo or opt into commits on a disposable branch.
 - [`examples/s3drive`](examples/s3drive): an S3 bucket as a drive, using the
   AWS SDK. A `PathBackend`, about 550 lines. Files above a part size (8 MiB)
   move in parts, several at a time: multipart upload, multipart copy for
@@ -364,4 +376,4 @@ Implementation:
 - `crates/cebolla/src/linux/`: FUSE callbacks and optional systemd user service.
 - `crates/cebolla/src/windows/`: native Cloud Files callbacks and placeholder reconciliation.
 - `crates/cebolla-bundle`: packaging and signing.
-- `examples/s3drive`: the S3 example application.
+- `examples/` contains the S3, cached S3, HTTP and GitHub applications.

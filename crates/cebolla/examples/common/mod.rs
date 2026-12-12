@@ -1,4 +1,4 @@
-//! Commands shared by the dirfs and s3drive examples.
+//! Commands shared by the example drives.
 use cebolla::{Backend, Config, Error, Result};
 use std::{future::Future, time::Duration};
 
