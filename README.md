@@ -58,6 +58,54 @@ Either way:
   `Unauthenticated` and `QuotaExceeded` make it hold work back until a call
   succeeds again, and show up in the status as needing the user's attention.
 
+## Embedding Cebolla
+
+Use the same backend factory as `run`. Call `serve_if_needed` at the
+beginning of `main`, before parsing arguments or opening windows. It handles
+OS launches of the File Provider extension and login worker. Ordinary
+launches return immediately and leave the application in control.
+
+```rust
+async fn connect(config: cebolla::Config) -> cebolla::Result<MyBackend> {
+    MyBackend::open(config.shared_dir()?).await
+}
+
+fn main() {
+    let config = cebolla::Config::new("account-1", "My Drive").persistent(true);
+    cebolla::serve_if_needed(&config, connect);
+    // Start your application normally and pass it config.
+}
+
+async fn enable(config: cebolla::Config) -> cebolla::Result<cebolla::Mount> {
+    cebolla::start(config, connect).await
+}
+
+async fn disable(mount: &cebolla::Mount) -> cebolla::Result<()> {
+    mount.stop().await
+}
+```
+
+- By default the polling worker lives in your process and owns its Tokio
+  runtime. On macOS the system manages the File Provider extension separately.
+  Use `.persistent(true)` for a supervised worker that outlives the host
+  and starts again at user login. Install the executable in a stable location
+  first. The OS may require approval.
+- A repeated start attaches to the same session. Stop before changing its
+  persistence or backend. Dropping a handle leaves the session running.
+  `mount.is_running()?` checks worker liveness. Check `mount.status()` for
+  connectivity and startup failures. The worker retries failed connections.
+- A login worker runs the same executable with its own copy of the factory.
+  Reconstruct the same domain and configuration at launch. Load credentials
+  from durable storage. Captured objects, arguments and transient environment
+  variables are not transferred to another process.
+- `mount.stop().await?` or `cebolla::stop(&config).await?` stops syncing
+  and removes login registration. This keeps the registered folder, local
+  data, credentials and indexes. Use `unregister` to remove the OS integration.
+  A slow shutdown can time out. Retry stop after outstanding writes finish.
+
+The optional CLI handles the launch hook for you. Use `run` for the default
+lifetime, `start` for persistent operation, and `stop` to disconnect.
+
 ## Status
 
 For the app's own UI (a menu bar icon, a sync window), any process of the
@@ -106,7 +154,7 @@ No app bundle is needed.
 cargo run -p cebolla --example dirfs -- run
 # From another terminal, open the path printed by run
 cargo run -p cebolla --example dirfs -- status
-# After stopping run with Ctrl+C
+cargo run -p cebolla --example dirfs -- stop
 cargo run -p cebolla --example dirfs -- unregister
 ```
 
@@ -118,7 +166,10 @@ remote. The Explorer folder is `Config::sync_root()`, normally
 
 - `run` registers the root and serves it in the foreground. `register`
   only registers it. Open the printed folder directly or pin it to Quick
-  Access. There is no installer, sidebar extension or auto-start service.
+  Access. Persistent start uses Windows PowerShell and Task Scheduler to
+  register a limited, per-user logon task. Cebolla restarts failed workers
+  with backoff. The task requires no stored password. The task is removed
+  by stop. Use the same state directory at login and in your application.
 - The root is listed at startup. Opening a subfolder requests its pages
   from the backend. Opening a file hydrates its contents. Remote changes
   invalidate clean cached content on the next poll or notification.
@@ -136,7 +187,9 @@ remote. The Explorer folder is `Config::sync_root()`, normally
 
 To test the native integration, build the `dirfs` example and run
 `pwsh -File crates/cebolla/tests/cloud-files.ps1`. The test uses isolated
-temporary directories and unregisters its root on exit.
+temporary directories and unregisters its root on exit. The optional
+`cargo test -p cebolla --test mount -- --login` test creates a temporary
+scheduled task, exercises crash recovery and removes it on completion.
 
 ## macOS
 
@@ -160,7 +213,11 @@ $APP unregister
 
 `run` is the normal mode. macOS stops the extension whenever it is idle, so
 the app stays alive and wakes it every `poll_interval` to look for remote
-changes. `register` only adds the domain and exits.
+changes. `register` only adds the domain and exits. Persistent mode requires
+macOS 13 or later and a bundle built with the current `cebolla-bundle`.
+It uses Service Management to register the bundled LaunchAgent. If prompted,
+allow it in Login Items. Stopping disconnects the domain. Starting again
+reconnects it.
 
 Things macOS insists on:
 
@@ -203,8 +260,9 @@ Design questions the interface does not answer yet:
   `write`/`remove` want an expected version (If-Match) and a conflict error.
 - **`read` cannot pin a version**, so a file fetched in several ranges
   (Windows) could mix two versions; it also costs a `stat` per download.
-- **One mount per binary.** `run` owns `main` and the command line; several
-  accounts, or a GUI app, need a `serve` / mount-management split.
+- **One background domain per executable.** Login and extension launches
+  must resolve to the same domain as the host. Multi-account routing is
+  not implemented.
 - **Read-only is all-or-nothing** (`Metadata::read_only`), and the root is
   always writable.
 - **Names** must be valid and unique on the target filesystem. Windows
@@ -233,6 +291,7 @@ Implementation:
 ## Layout
 
 - `crates/cebolla/src/lib.rs`: public API (`Backend`, `Config`, `run`).
+- `crates/cebolla/src/lifecycle.rs`: session ownership, start, stop and OS launches.
 - `crates/cebolla/src/path.rs`: `PathBackend` and the `ByPath` adapter.
 - `crates/cebolla/src/engine.rs`: platform-independent core (snapshot, change log).
 - `crates/cebolla/src/status.rs`: the status report and the monitor that fills it in.

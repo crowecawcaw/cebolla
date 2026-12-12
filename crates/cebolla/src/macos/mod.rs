@@ -39,6 +39,7 @@ extern "C" {
     fn cebolla_shim_shared_dir() -> *mut c_char;
     fn cebolla_shim_prepare(cmd: *const c_char);
     fn cebolla_shim_control(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char) -> *mut c_char;
+    fn dispatch_main() -> !;
     fn NSExtensionMain(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn _NSGetArgc() -> *mut c_int;
     fn _NSGetArgv() -> *mut *mut *mut c_char;
@@ -119,6 +120,13 @@ pub(crate) fn validate(_: &Config) -> Result<()> {
     shared_dir().map(|_| ())
 }
 
+// File Provider can deliver completions on the main queue. Leave it free
+// while the CLI waits for a lifecycle operation. GUI callers own their loop.
+pub(crate) fn run_cli(cli: impl FnOnce() + Send + 'static) -> ! {
+    std::thread::spawn(cli);
+    unsafe { dispatch_main() }
+}
+
 pub(crate) fn prepare_cli(config: &Config, command: &str) -> Result<()> {
     validate(config)?;
     if command == "status" && std::env::var_os("CEBOLLA_RELAUNCHED").is_none() {
@@ -131,15 +139,15 @@ pub(crate) fn prepare_cli(config: &Config, command: &str) -> Result<()> {
 
 // launchd supervises the bundled agent. LaunchServices must launch the
 // process that communicates with fileproviderd. -W ties the two lifetimes.
-pub(crate) fn launch_worker() -> ! {
+pub(crate) fn launch_worker() -> Result<()> {
     let exe = std::env::current_exe().expect("agent executable");
     let app = exe.ancestors().nth(3).expect("app bundle");
-    let result = std::process::Command::new("/usr/bin/open")
+    std::process::Command::new("/usr/bin/open")
         .args(["-n", "-W", "-g"])
         .arg(app)
         .args(["--args", "--cebolla-agent"])
-        .status();
-    std::process::exit(if result.is_ok_and(|s| s.success()) { 0 } else { 1 })
+        .status()?;
+    Ok(())
 }
 
 fn control(config: &Config, command: &str) -> Result<()> {
@@ -170,7 +178,10 @@ pub(crate) fn unregister(config: &Config) -> Result<()> {
     // locked until removal completes.
     for item in std::fs::read_dir(config.state_dir())? {
         let item = item?;
-        if matches!(item.file_name().to_str(), Some("domain" | "control.lock" | "provider.lock")) {
+        if matches!(
+            item.file_name().to_str(),
+            Some("domain" | "control.lock" | "provider.lock" | "supervisor.lock")
+        ) {
             continue;
         }
         if item.file_type()?.is_dir() {

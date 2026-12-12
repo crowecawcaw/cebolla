@@ -546,9 +546,11 @@ where
     let make = Arc::new(make);
     let worker = make.clone();
     serve_if_needed(&config, move |config| worker(config));
-    if let Err(error) = lifecycle::cli(config, move |config| make(config)) {
+    let command = std::env::args().nth(1).unwrap_or_else(|| "run".into());
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::prepare_cli(&config, &command) {
         eprintln!("cebolla: {error}");
         std::process::exit(1);
     }
-    std::process::exit(0)
+    lifecycle::run_process(move || lifecycle::cli(&command, config, move |config| make(config)))
 }

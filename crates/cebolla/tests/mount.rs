@@ -31,6 +31,11 @@ fn main() {
         if ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(Error::unavailable("temporary failure"));
         }
+        // Only the explicitly requested login test simulates a crash.
+        if config.persistent && config.state_dir().join("crash-once").is_file() {
+            fs::remove_file(config.state_dir().join("crash-once"))?;
+            std::process::exit(1);
+        }
         fs::write(config.state_dir().join("worker"), std::process::id().to_string())?;
         Ok(Empty)
     }
@@ -49,16 +54,20 @@ fn main() {
     let config = config.persistent(login);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let test = runtime.block_on(async {
+        if login {
+            fs::create_dir_all(config.state_dir())?;
+            fs::write(config.state_dir().join("crash-once"), [])?;
+        }
         let first = cebolla::start(config.clone(), connect).await?;
-        let second = cebolla::start(config.clone(), connect).await?;
         let worker = config.state_dir().join("worker");
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(Duration::from_secs(if login { 30 } else { 12 }), async {
             while !worker.exists() || first.status().problem.is_some() || first.status().last_checked.is_none() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
         .map_err(Error::other)?;
+        let second = cebolla::start(config.clone(), connect).await?;
         let pid = fs::read_to_string(&worker)?;
         if (pid == std::process::id().to_string()) == login || !second.is_running()? {
             return Err(Error::other("expected one worker with the requested lifetime"));
@@ -85,5 +94,6 @@ fn main() {
         fs::remove_dir_all(base).unwrap();
     }
     test.unwrap();
+    println!("Mount lifecycle passed (login and crash recovery: {login})");
     assert!(cleanup.success());
 }

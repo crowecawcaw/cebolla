@@ -36,12 +36,20 @@ jobs:
           "RUSTFS_BIN=$bin" >> $env:GITHUB_ENV
       - run: cargo +stable build --locked --workspace --all-targets
       - run: cargo +stable test --locked --workspace
+      - name: Verify macOS app and login agent packaging
+        if: runner.os == 'macOS'
+        run: |
+          target/debug/cebolla-bundle --bin target/debug/examples/dirfs --name Demo \
+            --bundle-id org.example.cebolla --team TEST000000 --identity - --out target
+          plutil -lint target/Demo.app/Contents/Library/LaunchAgents/cebolla.plist
+          codesign --verify --deep target/Demo.app
       - name: Exercise Windows placeholders
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (Get-Service cldflt -ErrorAction SilentlyContinue) {
             ./crates/cebolla/tests/cloud-files.ps1
+            cargo +stable test --locked -p cebolla --test mount -- --login
           } else {
             Write-Warning "Cloud Files filter unavailable on this runner"
           }

@@ -110,7 +110,11 @@ fn control(config: &Config) -> Result<File> {
 }
 
 fn lease(config: &Config) -> Result<Option<File>> {
-    let file = lock_file(config, "provider.lock")?;
+    try_lock(config, "provider.lock")
+}
+
+fn try_lock(config: &Config, name: &str) -> Result<Option<File>> {
+    let file = lock_file(config, name)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -133,7 +137,11 @@ fn start_inner(config: Config, make: Factory) -> Result<Mount> {
     let _control = control(&config)?;
     let path = config.state_dir().join("session");
     let persistent = config.state_dir().join("login");
-    let Some(worker) = lease(&config)? else {
+    // The worker may be between crash retries. An active supervisor still
+    // owns that session, even while no provider is connected.
+    let supervisor = try_lock(&config, "supervisor.lock")?;
+    let worker = lease(&config)?;
+    let (Some(worker), Some(supervisor)) = (worker, supervisor) else {
         let session = fs::read_to_string(path)?;
         if config.persistent != persistent.try_exists()? {
             return Err(Error::other("stop the running mount before changing persistence"));
@@ -154,6 +162,7 @@ fn start_inner(config: Config, make: Factory) -> Result<Mount> {
     let result = if mount.config.persistent {
         fs::write(&persistent, &mount.session)?;
         drop(worker);
+        drop(supervisor);
         platform::login(&mount.config, true).and_then(|_| wait(|| mount.is_running()))
     } else {
         let serving = mount.clone();
@@ -188,6 +197,9 @@ fn stop_inner(config: &Config, expected: Option<&str>) -> Result<()> {
     let path = config.state_dir().join("session");
     let login = config.state_dir().join("login");
     if let Some(id) = expected {
+        if !path.try_exists()? && !login.try_exists()? {
+            return Ok(());
+        }
         if path.try_exists()? && fs::read_to_string(&path)? != id {
             return Ok(());
         }
@@ -198,16 +210,15 @@ fn stop_inner(config: &Config, expected: Option<&str>) -> Result<()> {
     wait(|| Ok(lease(config)?.is_some()))?;
     if login.try_exists()? {
         platform::login(config, false)?;
+        wait(|| Ok(try_lock(config, "supervisor.lock")?.is_some()))?;
         fs::remove_file(login)?;
     }
     platform::disconnect(config)
 }
 
-fn agent(mut config: Config, make: Factory) -> Result<()> {
+fn agent(mut config: Config, make: Factory, supervise: bool) -> Result<()> {
     config.persistent = true;
     platform::validate(&config)?;
-    let worker = lock_file(&config, "provider.lock")?;
-    worker.lock()?;
     let login = config.state_dir().join("login");
     if !login.try_exists()? {
         return Ok(());
@@ -216,8 +227,32 @@ fn agent(mut config: Config, make: Factory) -> Result<()> {
         session: fs::read_to_string(login)?,
         config,
     };
-    if mount.requested() {
-        serve(mount, make, worker)?;
+    if supervise {
+        let supervisor = lock_file(&mount.config, "supervisor.lock")?;
+        supervisor.lock()?;
+        // A scheduled task can complete successfully from the scheduler's
+        // perspective even if the executable returns a failure status.
+        let mut delay = Duration::from_secs(1);
+        while mount.requested() {
+            let started = Instant::now();
+            if let Err(error) = platform::launch_worker() {
+                eprintln!("cebolla: {error}");
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                delay = Duration::from_secs(1);
+            }
+            let until = Instant::now() + delay;
+            while mount.requested() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(200));
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    } else {
+        let worker = lock_file(&mount.config, "provider.lock")?;
+        worker.lock()?;
+        if mount.requested() {
+            serve(mount, make, worker)?;
+        }
     }
     Ok(())
 }
@@ -236,29 +271,35 @@ where
         platform::extension(config.clone(), factory(make));
     }
     let arg = std::env::args_os().nth(1);
-    #[cfg(target_os = "macos")]
-    if arg.as_deref() == Some("--cebolla-launch".as_ref()) {
-        platform::launch_worker();
-    }
-    if arg.as_deref() == Some("--cebolla-agent".as_ref()) {
-        if let Err(error) = agent(config.clone(), factory(make)) {
-            eprintln!("cebolla: {error}");
-            std::process::exit(1)
-        }
-        std::process::exit(0)
+    let supervise = arg.as_deref() == Some("--cebolla-launch".as_ref());
+    if supervise || arg.as_deref() == Some("--cebolla-agent".as_ref()) {
+        let config = config.clone();
+        run_process(move || agent(config, factory(make), supervise))
     }
 }
 
-pub(crate) fn cli<B, M, F>(mut config: Config, make: M) -> Result<()>
+// Only CLI and explicitly dispatched OS processes have an owned main loop.
+pub(crate) fn run_process(work: impl FnOnce() -> Result<()> + Send + 'static) -> ! {
+    let run = move || match work() {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("cebolla: {error}");
+            std::process::exit(1)
+        }
+    };
+    #[cfg(target_os = "macos")]
+    platform::run_cli(move || run());
+    #[cfg(not(target_os = "macos"))]
+    run()
+}
+
+pub(crate) fn cli<B, M, F>(command: &str, mut config: Config, make: M) -> Result<()>
 where
     B: Backend,
     M: Fn(Config) -> F + Send + Sync + 'static,
     F: Future<Output = Result<B>> + Send + 'static,
 {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "run".into());
-    #[cfg(target_os = "macos")]
-    platform::prepare_cli(&config, &command)?;
-    match command.as_str() {
+    match command {
         "start" | "run" => {
             if command == "start" {
                 config.persistent = true;
@@ -298,6 +339,9 @@ where
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
+    pub fn launch_worker() -> Result<()> {
+        Err(Error::Unsupported)
+    }
     pub fn validate(_: &Config) -> Result<()> {
         Err(Error::Unsupported)
     }

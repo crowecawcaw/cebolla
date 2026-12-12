@@ -575,7 +575,7 @@ private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
         open.arguments = ["-n", "--env", "CEBOLLA_RELAUNCHED=1", Bundle.main.bundlePath, "--args", command]
         do { try open.run() } catch { return }
         open.waitUntilExit()
-        print("started in the background (quit it with: pkill -f '\(Bundle.main.bundlePath)/Contents/MacOS')")
+        print("started in the background (use the stop command to disconnect)")
         exit(open.terminationStatus)
     }
     open.arguments = ["-n", "-W", "--stdout", out.path, "--stderr", out.path, "--env", "CEBOLLA_RELAUNCHED=1",

@@ -244,6 +244,14 @@ pub(crate) async fn serve(mount: &Mount, make: Factory) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn launch_worker() -> Result<()> {
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--cebolla-agent")
+        .creation_flags(0x08000000)
+        .status()?;
+    Ok(())
+}
+
 pub(crate) fn login(config: &Config, enable: bool) -> Result<()> {
     // Pass paths as data, never as part of the PowerShell program.
     let powershell =
