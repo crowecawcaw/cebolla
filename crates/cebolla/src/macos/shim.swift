@@ -476,30 +476,6 @@ public func cebollaShimSharedDir() -> UnsafeMutablePointer<CChar>? {
     return strdup(url.path)
 }
 
-// CLI-only launch and status reporting. Embedded callers never dispatchMain,
-// exit or relaunch their UI from a mount operation.
-@_cdecl("cebolla_shim_prepare")
-public func cebollaShimPrepare(_ cmd: UnsafePointer<CChar>) {
-    let command = String(cString: cmd)
-    relaunchThroughLaunchServicesIfNeeded(command)
-    guard command == "status" else { return }
-    NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
-        if let error = error { print("cebolla: status failed: \(error)"); exit(1) }
-        if domains.isEmpty { print("no domains registered") }
-        let group = DispatchGroup()
-        for d in domains {
-            group.enter()
-            let done: (URL?, Error?) -> Void = { url, _ in
-                print("\(d.identifier.rawValue): \(d.displayName)  enabled=\(d.userEnabled) disconnected=\(d.isDisconnected)  \(url?.path ?? "(no location)")")
-                group.leave()
-            }
-            if let m = NSFileProviderManager(for: d) { m.getUserVisibleURL(for: .rootContainer, completionHandler: done) } else { done(nil, nil) }
-        }
-        group.notify(queue: .global()) { exit(0) }
-    }
-    dispatchMain()
-}
-
 // Called on Cebolla's control thread. Return a malloc'd error to Rust.
 @_cdecl("cebolla_shim_control")
 public func cebollaShimControl(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>,
@@ -555,42 +531,4 @@ public func cebollaShimControl(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePo
     }
     if semaphore.wait(timeout: .now() + 30) == .timedOut { return strdup("File Provider request timed out") }
     return failure.flatMap { strdup(String(describing: $0)) }
-}
-
-/// fileproviderd only recognises the caller as the provider's app when it was
-/// started by LaunchServices. If someone ran the binary straight from a shell,
-/// run the same command again through `open` and relay its output.
-private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
-    let env = ProcessInfo.processInfo.environment
-    guard let bundleId = Bundle.main.bundleIdentifier else { return }
-    if env["CEBOLLA_RELAUNCHED"] != nil { return }
-    if env["XPC_SERVICE_NAME"]?.hasPrefix("application.\(bundleId).") == true { return }
-
-    let out = FileManager.default.temporaryDirectory.appendingPathComponent("cebolla-\(UUID().uuidString).out")
-    FileManager.default.createFile(atPath: out.path, contents: nil)
-    defer { try? FileManager.default.removeItem(at: out) }
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    if command == "run" {
-        open.arguments = ["-n", "--env", "CEBOLLA_RELAUNCHED=1", Bundle.main.bundlePath, "--args", command]
-        do { try open.run() } catch { return }
-        open.waitUntilExit()
-        print("started in the background (use the stop command to disconnect)")
-        exit(open.terminationStatus)
-    }
-    open.arguments = ["-n", "-W", "--stdout", out.path, "--stderr", out.path, "--env", "CEBOLLA_RELAUNCHED=1",
-                      Bundle.main.bundlePath, "--args", command]
-    open.standardError = FileHandle.nullDevice  // `open -W` complains if the app has already exited
-    do { try open.run() } catch { return }
-    open.waitUntilExit()
-    // The app may outlive `open` by a moment; wait for its output.
-    var data = Data()
-    for _ in 0..<100 {
-        data = (try? Data(contentsOf: out)) ?? Data()
-        if !data.isEmpty || command != "status" { break }
-        usleep(100_000)
-    }
-    // Not `write(_:)`: that raises an Objective-C exception if stdout is a closed pipe.
-    try? FileHandle.standardOutput.write(contentsOf: data)
-    exit(open.terminationStatus != 0 || String(data: data, encoding: .utf8)?.contains("cebolla: ") == true ? 1 : 0)
 }

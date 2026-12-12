@@ -5,7 +5,7 @@
 //! Name.app/Contents/PlugIns/NameFileProvider.appex/Contents/MacOS/<bin>   (serves files)
 //! ```
 //!
-//! Both are the same executable; `cebolla::run` works out which role it has.
+//! Both are the same executable; `cebolla::serve_if_needed` works out which role it has.
 use std::{
     env, fs,
     path::{Path, PathBuf},

@@ -40,7 +40,16 @@ impl Mount {
     /// True while the provider (on macOS, the polling agent) holds its lease.
     /// This is independent of backend connectivity.
     pub fn is_running(&self) -> Result<bool> {
-        Ok(self.requested() && lease(&self.config)?.is_none())
+        // Stop removes the request before in-flight writes finish. A host
+        // waiting for shutdown must stay alive until the worker lets go.
+        if lease(&self.config)?.is_some() {
+            return Ok(false);
+        }
+        match fs::read_to_string(self.config.state_dir().join("session")) {
+            Ok(id) => Ok(id == self.session),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Stop serving and remove login registration, retaining local data.
@@ -79,6 +88,18 @@ where
 pub async fn stop(config: &Config) -> Result<()> {
     let config = config.clone();
     background(move || stop_inner(&config, None)).await
+}
+
+/// Stop syncing and remove the OS registration. Online-only placeholders
+/// can disappear. To keep the registered folder, use [stop] instead.
+pub async fn unregister(config: &Config) -> Result<()> {
+    let config = config.clone();
+    background(move || {
+        let _control = control(&config)?;
+        shutdown(&config, None)?;
+        platform::unregister(&config)
+    })
+    .await
 }
 
 fn lock_file(config: &Config, name: &str) -> Result<File> {
@@ -194,6 +215,11 @@ fn serve(mount: Mount, make: Factory, _worker: File) -> Result<()> {
 
 fn stop_inner(config: &Config, expected: Option<&str>) -> Result<()> {
     let _control = control(config)?;
+    shutdown(config, expected)
+}
+
+// The caller holds the control lock through shutdown and optional removal.
+fn shutdown(config: &Config, expected: Option<&str>) -> Result<()> {
     let path = config.state_dir().join("session");
     let login = config.state_dir().join("login");
     if let Some(id) = expected {
@@ -259,7 +285,7 @@ fn agent(mut config: Config, make: Factory, supervise: bool) -> Result<()> {
 
 /// Call at the beginning of main before starting the UI. Ordinary launches
 /// return immediately. OS launches run the File Provider extension or login
-/// worker and exit. [crate::run] already calls this for CLI applications.
+/// worker and exit.
 pub fn serve_if_needed<B, M, F>(config: &Config, make: M)
 where
     B: Backend,
@@ -274,66 +300,18 @@ where
     let supervise = arg.as_deref() == Some("--cebolla-launch".as_ref());
     if supervise || arg.as_deref() == Some("--cebolla-agent".as_ref()) {
         let config = config.clone();
-        run_process(move || agent(config, factory(make), supervise))
-    }
-}
-
-// Only CLI and explicitly dispatched OS processes have an owned main loop.
-pub(crate) fn run_process(work: impl FnOnce() -> Result<()> + Send + 'static) -> ! {
-    let run = move || match work() {
-        Ok(()) => std::process::exit(0),
-        Err(error) => {
-            eprintln!("cebolla: {error}");
-            std::process::exit(1)
-        }
-    };
-    #[cfg(target_os = "macos")]
-    platform::run_cli(move || run());
-    #[cfg(not(target_os = "macos"))]
-    run()
-}
-
-pub(crate) fn cli<B, M, F>(command: &str, mut config: Config, make: M) -> Result<()>
-where
-    B: Backend,
-    M: Fn(Config) -> F + Send + Sync + 'static,
-    F: Future<Output = Result<B>> + Send + 'static,
-{
-    match command {
-        "start" | "run" => {
-            if command == "start" {
-                config.persistent = true;
+        let worker = move || match agent(config, factory(make), supervise) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("cebolla: {error}");
+                std::process::exit(1)
             }
-            let mount = start_inner(config, factory(make))?;
-            #[cfg(windows)]
-            println!("Sync root: {}", mount.config.sync_root().display());
-            if command == "run" && !mount.config.persistent {
-                // A stop request clears the session before outstanding writes drain.
-                // Keep the CLI alive until the worker releases its lease.
-                while lease(&mount.config)?.is_none() {
-                    thread::sleep(Duration::from_millis(250));
-                }
-            }
-        }
-        "stop" => stop_inner(&config, None)?,
-        "register" => {
-            let _control = control(&config)?;
-            platform::register(&config)?;
-        }
-        "unregister" => {
-            stop_inner(&config, None)?;
-            let _control = control(&config)?;
-            let _lease = lease(&config)?.ok_or_else(|| Error::other("provider still running"))?;
-            platform::unregister(&config)?;
-        }
-        "status" => {
-            #[cfg(windows)]
-            println!("{}", config.sync_root().display());
-            print!("{}", crate::status(&config));
-        }
-        _ => return Err(Error::other("expected run, start, stop, register, unregister or status")),
+        };
+        #[cfg(target_os = "macos")]
+        platform::agent_main(move || worker());
+        #[cfg(not(target_os = "macos"))]
+        worker()
     }
-    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

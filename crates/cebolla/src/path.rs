@@ -2,7 +2,7 @@
 //! WebDAV, SFTP, a plain directory.
 //!
 //! Implement [`PathBackend`], then wrap it in [`ByPath`] to get a
-//! [`Backend`](crate::Backend). `ByPath` hands the OS identifiers that survive
+//! [`Backend`]. `ByPath` hands the OS identifiers that survive
 //! local renames and moves, and keeps the table from identifier to current
 //! path on disk.
 //!
@@ -40,7 +40,7 @@ pub trait PathBackend: Send + Sync + 'static {
     fn stat(&self, path: &str) -> impl Future<Output = Result<Metadata>> + Send;
 
     /// Direct children of a directory, one page at a time; see
-    /// [`Backend::list`](crate::Backend::list).
+    /// [`Backend::list`].
     fn list(&self, dir: &str, cursor: Option<String>) -> impl Future<Output = Result<Page<DirEntry>>> + Send;
 
     /// Contents of a file: all of it, or just `range`.
@@ -70,7 +70,7 @@ pub trait PathBackend: Send + Sync + 'static {
         async { Err(Error::Unsupported) }
     }
 
-    /// See [`Backend::watch`](crate::Backend::watch).
+    /// See [`Backend::watch`].
     fn watch(&self, notifier: Notifier) {
         let _ = notifier;
     }
@@ -155,7 +155,7 @@ impl Table {
     }
 }
 
-/// Adapts a [`PathBackend`] into a [`Backend`](crate::Backend).
+/// Adapts a [`PathBackend`] into a [`Backend`].
 ///
 /// Items renamed or moved on the remote by someone else look like a deletion
 /// plus a new item, since a path is all there is to go on.

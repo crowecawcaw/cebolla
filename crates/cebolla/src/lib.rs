@@ -10,10 +10,11 @@
 //!   Wrap it in [`path::ByPath`] to get a [`Backend`].
 //!
 //! ```ignore
-//! fn main() {
-//!     let config = cebolla::Config::new("my-drive", "My Drive");
-//!     cebolla::run(config, |_config| async { MyDrive::connect().await });
-//! }
+//! // At launch, before opening the UI:
+//! cebolla::serve_if_needed(&config, connect);
+//! // When the user enables or disables sync:
+//! let mount = cebolla::start(config, connect).await?;
+//! mount.stop().await?;
 //! ```
 //!
 //! Backend futures run on a multi-threaded Tokio runtime owned by the library.
@@ -24,7 +25,7 @@
 
 mod engine;
 mod lifecycle;
-pub use lifecycle::{serve_if_needed, start, stop, Mount};
+pub use lifecycle::{serve_if_needed, start, stop, unregister, Mount};
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod path;
@@ -450,7 +451,7 @@ impl Config {
     }
 
     /// Keep serving after the host exits and at future logins. Defaults to
-    /// false. The executable must call [`serve_if_needed`] or [`run`] at launch.
+    /// false. The executable must call [`serve_if_needed`] at launch.
     pub fn persistent(mut self, enabled: bool) -> Self {
         self.persistent = enabled;
         self
@@ -532,25 +533,4 @@ pub fn status(config: &Config) -> Status {
 /// Changes are noticed within about half a second.
 pub fn watch_status(config: &Config, on_change: impl FnMut(Status) + Send + 'static) -> StatusWatcher {
     status::watch(config, on_change)
-}
-
-/// Optional CLI entry point. Dispatches OS launches and handles `run`,
-/// `start` (persistent), `stop`, `register`, `unregister` and `status`.
-/// GUI apps can use [`serve_if_needed`] and [`start`] instead.
-pub fn run<B, M, Fut>(config: Config, make: M) -> !
-where
-    B: Backend,
-    M: Fn(Config) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<B>> + Send + 'static,
-{
-    let make = Arc::new(make);
-    let worker = make.clone();
-    serve_if_needed(&config, move |config| worker(config));
-    let command = std::env::args().nth(1).unwrap_or_else(|| "run".into());
-    #[cfg(target_os = "macos")]
-    if let Err(error) = macos::prepare_cli(&config, &command) {
-        eprintln!("cebolla: {error}");
-        std::process::exit(1);
-    }
-    lifecycle::run_process(move || lifecycle::cli(&command, config, move |config| make(config)))
 }

@@ -28,9 +28,8 @@ impl PathBackend for MyStore {
     // create_dir, write, rename, remove, watch
 }
 
-fn main() {
-    let config = Config::new("account-1", "My Drive");
-    cebolla::run(config, |config| async move { Ok(ByPath::new(MyStore::connect().await?, &config)) });
+async fn connect(config: Config) -> Result<ByPath<MyStore>> {
+    Ok(ByPath::new(MyStore::connect().await?, &config))
 }
 ```
 
@@ -60,7 +59,7 @@ Either way:
 
 ## Embedding Cebolla
 
-Use the same backend factory as `run`. Call `serve_if_needed` at the
+Pass your backend factory to `serve_if_needed` at the
 beginning of `main`, before parsing arguments or opening windows. It handles
 OS launches of the File Provider extension and login worker. Ordinary
 launches return immediately and leave the application in control.
@@ -100,11 +99,9 @@ async fn disable(mount: &cebolla::Mount) -> cebolla::Result<()> {
   variables are not transferred to another process.
 - `mount.stop().await?` or `cebolla::stop(&config).await?` stops syncing
   and removes login registration. This keeps the registered folder, local
-  data, credentials and indexes. Use `unregister` to remove the OS integration.
+  data, credentials and indexes. Use `cebolla::unregister(&config).await?`
+  to remove the OS integration.
   A slow shutdown can time out. Retry stop after outstanding writes finish.
-
-The optional CLI handles the launch hook for you. Use `run` for the default
-lifetime, `start` for persistent operation, and `stop` to disconnect.
 
 ## Status
 
@@ -132,6 +129,10 @@ account), is yours to add.
 
 ## Examples
 
+Both examples accept `start` to serve in the foreground, `start --persistent`
+to keep serving after exit, `status`, `stop` and `unregister`. The examples
+own these commands. The library handles only its OS launch arguments.
+
 - [`examples/s3drive`](examples/s3drive): an S3 bucket as a drive, using the
   AWS SDK. A `PathBackend`, about 550 lines. Files above a part size (8 MiB)
   move in parts, several at a time: multipart upload, multipart copy for
@@ -151,8 +152,8 @@ Use a local NTFS volume on Windows 10 or 11 with the Cloud Files filter
 No app bundle is needed.
 
 ```powershell
-cargo run -p cebolla --example dirfs -- run
-# From another terminal, open the path printed by run
+cargo run -p cebolla --example dirfs -- start
+# From another terminal, open the path printed by start
 cargo run -p cebolla --example dirfs -- status
 cargo run -p cebolla --example dirfs -- stop
 cargo run -p cebolla --example dirfs -- unregister
@@ -162,14 +163,13 @@ For the demo, add files to `%USERPROFILE%\CebollaDemo` to simulate the
 remote. The Explorer folder is `Config::sync_root()`, normally
 `%LOCALAPPDATA%\cebolla\demo\files`. If set, `XDG_STATE_HOME` replaces
 `LOCALAPPDATA`. For S3, use the same `configure` options as below, then
-`cargo run -p s3drive -- run`. The demo saves credentials in plain text.
+`cargo run -p s3drive -- start`. The demo saves credentials in plain text.
 
-- `run` registers the root and serves it in the foreground. `register`
-  only registers it. Open the printed folder directly or pin it to Quick
-  Access. Persistent start uses Windows PowerShell and Task Scheduler to
-  register a limited, per-user logon task. Cebolla restarts failed workers
-  with backoff. The task requires no stored password. The task is removed
-  by stop. Use the same state directory at login and in your application.
+- Open the printed folder directly or pin it to Quick Access.
+- Persistent start uses Windows PowerShell and Task Scheduler to register
+  a limited, per-user logon task. Cebolla restarts failed workers with
+  backoff. The task requires no stored password. `stop` removes it.
+  Use the same state directory at login and in your application.
 - The root is listed at startup. Opening a subfolder requests its pages
   from the backend. Opening a file hydrates its contents. Remote changes
   invalidate clean cached content on the next poll or notification.
@@ -204,16 +204,17 @@ cargo run -p cebolla-bundle -- \
     --name S3Drive --bundle-id com.example.s3drive \
     --team <TEAMID> --identity "Developer ID Application: ..." \
     --out target
-APP=target/S3Drive.app/Contents/MacOS/s3drive
-AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... $APP configure --bucket my-bucket
-$APP run          # register, then stay running as the drive's agent
-$APP status       # what the drive is doing; domains, and whether macOS has them enabled
-$APP unregister
+APP=target/S3Drive.app
+BIN=$APP/Contents/MacOS/s3drive
+AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... $BIN configure --bucket my-bucket
+open -n -W "$APP" --args start --persistent
+$BIN status
+open -n -W "$APP" --args stop
+open -n -W "$APP" --args unregister
 ```
 
-`run` is the normal mode. macOS stops the extension whenever it is idle, so
-the app stays alive and wakes it every `poll_interval` to look for remote
-changes. `register` only adds the domain and exits. Persistent mode requires
+macOS stops the extension when idle. Cebolla wakes it every `poll_interval`
+to look for remote changes. Persistent mode requires
 macOS 13 or later and a bundle built with the current `cebolla-bundle`.
 It uses Service Management to register the bundled LaunchAgent. If prompted,
 allow it in Login Items. Stopping disconnects the domain. Starting again
@@ -222,10 +223,10 @@ reconnects it.
 Things macOS insists on:
 
 - The user has to turn the provider on once (System Settings > General >
-  Login Items & Extensions > File Providers). Until then `status` shows
-  `enabled=false` and the folder does not respond.
-- The app must be started by LaunchServices for `fileproviderd` to accept it.
-  Running the binary from a shell is handled: it relaunches itself via `open`.
+  Login Items & Extensions > File Providers). Until then the folder does
+  not respond.
+- Launch the bundled app through LaunchServices for domain operations.
+  The shell commands above use `open` for that purpose.
 - The first time another app (a terminal, say) touches the folder, macOS asks
   the user whether that app may access it.
 - The backend runs inside the sandboxed extension: outbound network is
@@ -278,8 +279,6 @@ Implementation:
 - `Status::pending` is macOS's own queue, which it refreshes at its own pace
   and caps in size; `transfers` and `failures` are exact.
 - `watch_status` checks the status file twice a second rather than being notified.
-- The `status` command relaunches the app through LaunchServices; run in a
-  tight loop it makes macOS restart the extension. Use `cebolla::status`.
 - State is JSON rewritten in full on every change.
 - Symlinks are not synced.
 - The S3 example has been run against RustFS, not against AWS itself. Part
@@ -290,7 +289,7 @@ Implementation:
 
 ## Layout
 
-- `crates/cebolla/src/lib.rs`: public API (`Backend`, `Config`, `run`).
+- `crates/cebolla/src/lib.rs`: public API (`Backend`, `Config`, `start`, `Mount`).
 - `crates/cebolla/src/lifecycle.rs`: session ownership, start, stop and OS launches.
 - `crates/cebolla/src/path.rs`: `PathBackend` and the `ByPath` adapter.
 - `crates/cebolla/src/engine.rs`: platform-independent core (snapshot, change log).

@@ -26,7 +26,7 @@ try {
     [Random]::new(42).NextBytes($data)
     [IO.File]::WriteAllBytes("$source/nested/item", $data)
     [IO.File]::WriteAllText("$source/top", 'first')
-    $provider = Start-Process $exe -ArgumentList run -WindowStyle Hidden -PassThru -RedirectStandardError $log
+    $provider = Start-Process $exe -ArgumentList start -WindowStyle Hidden -PassThru -RedirectStandardError $log
     Wait-Until { Test-Path "$root/nested" }
     if ((Get-Content "$base/cebolla/demo/state/snapshot.json" -Raw).Contains('"item"')) { throw 'Eager listing' }
     if ((Get-FileHash "$root/nested/item").Hash -ne (Get-FileHash "$source/nested/item").Hash) { throw 'Hydration failed' }
@@ -57,7 +57,7 @@ try {
     $provider.Kill()
     $provider.WaitForExit()
     try { [IO.File]::Delete("$root/nested/item") } catch { }
-    $provider = Start-Process $exe -ArgumentList run -WindowStyle Hidden -PassThru -RedirectStandardError "$base/restart.log"
+    $provider = Start-Process $exe -ArgumentList start -WindowStyle Hidden -PassThru -RedirectStandardError "$base/restart.log"
     Wait-Until { Test-Path "$root/nested/item" }
     if (!(Test-Path "$source/nested/item")) { throw 'Replayed an offline delete' }
     & $exe stop

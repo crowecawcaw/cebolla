@@ -47,9 +47,6 @@ fn main() {
     std::env::set_var("XDG_STATE_HOME", &base);
     let config = Config::new(exe.file_stem().unwrap().to_string_lossy(), "Cebolla lifecycle test");
     cebolla::serve_if_needed(&config, connect);
-    if std::env::args().nth(1).as_deref() == Some("unregister") {
-        cebolla::run(config, connect);
-    }
     let login = std::env::args().any(|arg| arg == "--login");
     let config = config.persistent(login);
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -89,11 +86,8 @@ fn main() {
         }
         Ok::<_, Error>(())
     });
-    let cleanup = std::process::Command::new(exe).arg("unregister").status().unwrap();
-    if cleanup.success() {
-        fs::remove_dir_all(base).unwrap();
-    }
+    runtime.block_on(cebolla::unregister(&config)).unwrap();
+    fs::remove_dir_all(base).unwrap();
     test.unwrap();
     println!("Mount lifecycle passed (login and crash recovery: {login})");
-    assert!(cleanup.success());
 }

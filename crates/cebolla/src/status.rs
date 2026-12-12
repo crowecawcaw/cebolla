@@ -33,7 +33,7 @@ pub enum Direction {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Operation {
-    /// Building the backend (the closure given to [`crate::run`]).
+    /// Building the backend (the factory given to [`crate::start`]).
     Start,
     /// Looking for remote changes.
     Poll,

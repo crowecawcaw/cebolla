@@ -5,6 +5,8 @@
 //!
 //! This is a [`Backend`] rather than a `PathBackend` because inodes give it
 //! real stable ids, so renames made in `~/CebollaDemo` show up as renames.
+mod common;
+
 use cebolla::{Backend, Config, Content, Entry, Error, ItemId, Metadata, Page, Reader, Result};
 use std::{
     collections::HashMap,
@@ -226,5 +228,7 @@ fn real_home() -> PathBuf {
 
 fn main() {
     let config = Config::new("demo", "Cebolla Demo").poll_interval(Some(Duration::from_secs(2)));
-    cebolla::run(config, |_| async { DirFs::new(real_home().join("CebollaDemo")) })
+    let connect = |_: Config| async { DirFs::new(real_home().join("CebollaDemo")) };
+    cebolla::serve_if_needed(&config, connect);
+    common::command(config, connect);
 }

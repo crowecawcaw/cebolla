@@ -3,7 +3,7 @@
 //! ```sh
 //! AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
 //!     s3drive configure --bucket my-bucket [--prefix photos] [--region us-east-1] [--endpoint http://...]
-//! s3drive run
+//! s3drive start --persistent
 //! s3drive watch     # print what the drive is doing, as it changes
 //! ```
 //!
@@ -11,6 +11,9 @@
 //! extension, a separate sandboxed process that sees neither the app's
 //! environment nor `~/.aws`. So the settings go into the directory the two
 //! share. (A real app would put the secret in the keychain instead.)
+#[path = "../../../crates/cebolla/examples/common/mod.rs"]
+mod common;
+
 use cebolla::{path::ByPath, Config, Error, Result};
 use s3drive::s3::{Settings, S3};
 use std::{env, path::PathBuf, time::Duration};
@@ -44,8 +47,17 @@ fn configure(config: &Config, args: &[String]) -> std::result::Result<PathBuf, S
     Ok(file)
 }
 
+async fn connect(config: Config) -> Result<ByPath<S3>> {
+    let file = settings_file(&config)?;
+    // Not configured yet: nothing can work until the user does something.
+    let bytes = std::fs::read(&file).map_err(|e| Error::unauthenticated(format!("{}: {e}; run `s3drive configure`", file.display())))?;
+    let settings: Settings = serde_json::from_slice(&bytes).map_err(Error::other)?;
+    Ok(ByPath::new(S3::new(settings), &config))
+}
+
 fn main() {
     let config = Config::new("s3", "S3 Drive").poll_interval(Some(Duration::from_secs(10)));
+    cebolla::serve_if_needed(&config, connect);
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("configure") {
         match configure(&config, &args[2..]) {
@@ -64,12 +76,5 @@ fn main() {
             std::thread::park();
         }
     }
-    cebolla::run(config, |config| async move {
-        let file = settings_file(&config)?;
-        // Not configured yet: nothing can work until the user does something.
-        let bytes =
-            std::fs::read(&file).map_err(|e| Error::unauthenticated(format!("{}: {e}; run `s3drive configure`", file.display())))?;
-        let settings: Settings = serde_json::from_slice(&bytes).map_err(Error::other)?;
-        Ok(ByPath::new(S3::new(settings), &config))
-    })
+    common::command(config, connect);
 }

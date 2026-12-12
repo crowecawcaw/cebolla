@@ -37,7 +37,6 @@ extern "C" {
     fn cebolla_shim_resolved(kind: c_int);
     fn cebolla_shim_log(msg: *const c_char);
     fn cebolla_shim_shared_dir() -> *mut c_char;
-    fn cebolla_shim_prepare(cmd: *const c_char);
     fn cebolla_shim_control(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char) -> *mut c_char;
     fn dispatch_main() -> !;
     fn NSExtensionMain(argc: c_int, argv: *mut *mut c_char) -> c_int;
@@ -120,21 +119,10 @@ pub(crate) fn validate(_: &Config) -> Result<()> {
     shared_dir().map(|_| ())
 }
 
-// File Provider can deliver completions on the main queue. Leave it free
-// while the CLI waits for a lifecycle operation. GUI callers own their loop.
-pub(crate) fn run_cli(cli: impl FnOnce() + Send + 'static) -> ! {
-    std::thread::spawn(cli);
+// Agent launches own their main queue. Ordinary application launches do not.
+pub(crate) fn agent_main(worker: impl FnOnce() + Send + 'static) -> ! {
+    std::thread::spawn(worker);
     unsafe { dispatch_main() }
-}
-
-pub(crate) fn prepare_cli(config: &Config, command: &str) -> Result<()> {
-    validate(config)?;
-    if command == "status" && std::env::var_os("CEBOLLA_RELAUNCHED").is_none() {
-        print!("{}", crate::status(config));
-    }
-    let command = CString::new(command).map_err(Error::other)?;
-    unsafe { cebolla_shim_prepare(command.as_ptr()) };
-    Ok(())
 }
 
 // launchd supervises the bundled agent. LaunchServices must launch the
