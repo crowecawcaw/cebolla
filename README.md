@@ -234,6 +234,10 @@ remote. The Explorer folder is `Config::sync_root()`, normally
   Leave the provider running until uploads finish. For managed placeholders,
   Windows waits for backend approval of deletes and in-root renames. A
   backend error rejects the operation. Moves outside the root are rejected.
+- Windows can report an editor's `ReplaceFile` save as a deletion followed
+  by a new local file. The delete callback carries no replacement flag.
+  The remote file may disappear until the next upload, and its ID can
+  change. Keep the provider running and check sync status after saving.
 - When the provider process is stopped, Windows can still allow local
   changes. Missing paths never trigger remote deletes or renames at
   restart. The remote name reappears and a local rename can leave an

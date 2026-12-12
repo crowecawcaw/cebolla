@@ -18,6 +18,20 @@ function Wait-Until([scriptblock] $test) {
     throw "Timeout waiting for $test"
 }
 
+# ReplaceFile can generate a delete notification for the old placeholder.
+# Wait for the replacement to be uploaded and converted before the next edit.
+function Wait-ForSave([string] $expected) {
+    Wait-Until {
+        try {
+            [IO.File]::ReadAllText("$source/local") -eq $expected -and
+                ([IO.File]::GetAttributes("$root/local") -band [IO.FileAttributes]::ReparsePoint)
+        } catch [IO.FileNotFoundException] {
+            $false
+        }
+    }
+    if ([IO.File]::ReadAllText("$root/local") -ne $expected) { throw 'Local save lost' }
+}
+
 try {
     $env:USERPROFILE = $base
     $env:XDG_STATE_HOME = $base
@@ -38,10 +52,10 @@ try {
     # Exercise both Windows replace APIs against a synced placeholder.
     [IO.File]::WriteAllText("$root/save.tmp", 'replacement')
     [IO.File]::Move("$root/save.tmp", "$root/local", $true)
-    Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'replacement' }
+    Wait-ForSave 'replacement'
     [IO.File]::WriteAllText("$root/save.tmp", 'second save')
     [IO.File]::Replace("$root/save.tmp", "$root/local", [NullString]::Value)
-    Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'second save' }
+    Wait-ForSave 'second save'
     if ((Test-Path "$root/save.tmp") -or (Test-Path "$source/save.tmp")) { throw 'Leftover temporary file' }
     Rename-Item "$root/local" renamed
     Wait-Until { Test-Path "$source/renamed" }
