@@ -248,7 +248,7 @@ pub(crate) fn watch(config: &Config, mut on_change: impl FnMut(Status) + Send + 
     let stop = Arc::new(AtomicBool::new(false));
     let (stopped, config) = (stop.clone(), config.clone());
     std::thread::Builder::new()
-        .name("peppercorn-status".into())
+        .name("cebolla-status".into())
         .spawn(move || {
             let mut last = None;
             while !stopped.load(Ordering::Relaxed) {
@@ -588,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_published_file_is_what_other_processes_read() {
-        let dir = std::env::temp_dir().join(format!("peppercorn-status-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cebolla-status-{}", std::process::id()));
         let path = dir.join(FILE);
         let m = Monitor::open(Some(path.clone()), |_| {});
         m.failed(Operation::Remove, Some(("id:9", Some("docs/old.txt"))), &Error::PermissionDenied);

@@ -1,2 +1,2 @@
-//! Example peppercorn application: an S3 bucket (or a prefix of one) as a drive.
+//! Example cebolla application: an S3 bucket (or a prefix of one) as a drive.
 pub mod s3;

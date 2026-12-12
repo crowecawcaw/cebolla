@@ -1,4 +1,4 @@
-//! `peppercorn`: implement one small async trait, get an OS-native "cloud
+//! `cebolla`: implement one small async trait, get an OS-native "cloud
 //! files" integration: files that appear in Finder/Explorer, download on
 //! demand, and sync changes back.
 //!
@@ -11,8 +11,8 @@
 //!
 //! ```ignore
 //! fn main() {
-//!     let config = peppercorn::Config::new("my-drive", "My Drive");
-//!     peppercorn::run(config, |_config| async { MyDrive::connect().await });
+//!     let config = cebolla::Config::new("my-drive", "My Drive");
+//!     cebolla::run(config, |_config| async { MyDrive::connect().await });
 //! }
 //! ```
 //!
@@ -491,7 +491,7 @@ impl Config {
         } else {
             home.join(".local/state")
         };
-        base.join("peppercorn").join(self.dir_name())
+        base.join("cebolla").join(self.dir_name())
     }
 }
 
@@ -544,7 +544,7 @@ where
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (config, make);
-        eprintln!("peppercorn: this platform is not supported yet");
+        eprintln!("cebolla: this platform is not supported yet");
         std::process::exit(1)
     }
 }

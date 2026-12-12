@@ -5,7 +5,7 @@
 //! `RUSTFS_BIN` points. The tests start it on a free port with a temporary
 //! data directory and stop it when they finish.
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use peppercorn::{path::ByPath, Backend, Content, Entry, Error, ItemId};
+use cebolla::{path::ByPath, Backend, Content, Entry, Error, ItemId};
 use s3drive::s3::{Settings, S3};
 use std::{
     path::PathBuf,
@@ -14,8 +14,8 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-const KEY: &str = "peppercorn-test";
-const SECRET: &str = "peppercorn-test-secret";
+const KEY: &str = "cebolla-test";
+const SECRET: &str = "cebolla-test-secret";
 
 struct Server {
     endpoint: String,

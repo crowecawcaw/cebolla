@@ -1,5 +1,5 @@
 // File Provider shim. Everything here is a thin translation between the
-// NSFileProviderReplicatedExtension callbacks and `peppercorn_call` in Rust.
+// NSFileProviderReplicatedExtension callbacks and `cebolla_call` in Rust.
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
@@ -7,13 +7,13 @@ import UniformTypeIdentifiers
 private typealias DoneFn = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>) -> Void
 private typealias ProgressFn = @convention(c) (UnsafeMutableRawPointer, UInt64, UInt64) -> Void
 
-@_silgen_name("peppercorn_call")
-private func peppercorn_call(_ method: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer,
+@_silgen_name("cebolla_call")
+private func cebolla_call(_ method: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer,
                              _ done: DoneFn, _ progress: ProgressFn) -> UInt64
-@_silgen_name("peppercorn_cancel")
-private func peppercorn_cancel(_ request: UInt64)
-@_silgen_name("peppercorn_pending")
-private func peppercorn_pending(_ json: UnsafePointer<CChar>)
+@_silgen_name("cebolla_cancel")
+private func cebolla_cancel(_ request: UInt64)
+@_silgen_name("cebolla_pending")
+private func cebolla_pending(_ json: UnsafePointer<CChar>)
 
 // MARK: - Wire types
 
@@ -93,8 +93,8 @@ private func call<R: Decodable>(_ method: String, _ args: [String: Any?], as _: 
         if total > 0 { progress.totalUnitCount = Int64(total) }
         progress.completedUnitCount = Int64(done)
     }
-    let request = method.withCString { m in json.withCString { a in peppercorn_call(m, a, ctx, done, report) } }
-    progress?.cancellationHandler = { peppercorn_cancel(request) }
+    let request = method.withCString { m in json.withCString { a in cebolla_call(m, a, ctx, done, report) } }
+    progress?.cancellationHandler = { cebolla_cancel(request) }
 }
 
 private func nsError(_ e: WireError) -> NSError {
@@ -171,7 +171,7 @@ private final class Item: NSObject, NSFileProviderItem {
 
 private var sharedManager: NSFileProviderManager?
 
-@objc(PeppercornFileProviderExtension)
+@objc(CebollaFileProviderExtension)
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     let manager: NSFileProviderManager?
@@ -349,7 +349,7 @@ private final class Enumerator: NSObject, NSFileProviderEnumerator {
                     // Our record of what the system has been told is gone, so we
                     // cannot say what changed. Have it re-enumerate everything it holds.
                     sharedManager?.reimportItems(below: .rootContainer) { error in
-                        if let error = error { NSLog("peppercorn: reimport failed: %@", String(describing: error)) }
+                        if let error = error { NSLog("cebolla: reimport failed: %@", String(describing: error)) }
                     }
                 }
             }
@@ -419,14 +419,14 @@ private final class PendingReader: NSObject, NSFileProviderEnumerationObserver {
     }
 
     func finishEnumeratingWithError(_ error: Error) {
-        NSLog("peppercorn: reading pending items failed: %@", String(describing: error))
+        NSLog("cebolla: reading pending items failed: %@", String(describing: error))
         finish(report: false)
     }
 
     private func finish(report: Bool) {
         let reply: [String: Any] = ["items": items, "truncated": truncated]
         if report, let data = try? JSONSerialization.data(withJSONObject: reply), let json = String(data: data, encoding: .utf8) {
-            json.withCString { peppercorn_pending($0) }
+            json.withCString { cebolla_pending($0) }
         }
         then()
         Self.lock.lock(); Self.running.remove(self); Self.lock.unlock()
@@ -435,22 +435,22 @@ private final class PendingReader: NSObject, NSFileProviderEnumerationObserver {
 
 // MARK: - Entry points called from Rust
 
-@_cdecl("peppercorn_shim_log")
-public func peppercornShimLog(_ msg: UnsafePointer<CChar>) {
+@_cdecl("cebolla_shim_log")
+public func cebollaShimLog(_ msg: UnsafePointer<CChar>) {
     NSLog("%@", String(cString: msg))
 }
 
 /// The backend reported remote changes: ask the system to enumerate them.
-@_cdecl("peppercorn_shim_signal")
-public func peppercornShimSignal() {
+@_cdecl("cebolla_shim_signal")
+public func cebollaShimSignal() {
     sharedManager?.signalEnumerator(for: .workingSet) { error in
-        if let error = error { NSLog("peppercorn: signalEnumerator failed: %@", String(describing: error)) }
+        if let error = error { NSLog("cebolla: signalEnumerator failed: %@", String(describing: error)) }
     }
 }
 
 /// A failure the system holds work back for is over: have it try again.
-@_cdecl("peppercorn_shim_resolved")
-public func peppercornShimResolved(_ kind: Int32) {
+@_cdecl("cebolla_shim_resolved")
+public func cebollaShimResolved(_ kind: Int32) {
     let code: NSFileProviderError.Code
     switch kind {
     case 0: code = .notAuthenticated
@@ -461,15 +461,15 @@ public func peppercornShimResolved(_ kind: Int32) {
         code = .cannotSynchronize
     }
     sharedManager?.signalErrorResolved(NSFileProviderError(code)) { error in
-        if let error = error { NSLog("peppercorn: signalErrorResolved failed: %@", String(describing: error)) }
+        if let error = error { NSLog("cebolla: signalErrorResolved failed: %@", String(describing: error)) }
     }
 }
 
 /// The app group container shared by the app and the extension, as a
 /// malloc'd C string, or nil when the bundle does not declare one.
-@_cdecl("peppercorn_shim_shared_dir")
-public func peppercornShimSharedDir() -> UnsafeMutablePointer<CChar>? {
-    guard let group = Bundle.main.object(forInfoDictionaryKey: "PeppercornAppGroup") as? String,
+@_cdecl("cebolla_shim_shared_dir")
+public func cebollaShimSharedDir() -> UnsafeMutablePointer<CChar>? {
+    guard let group = Bundle.main.object(forInfoDictionaryKey: "CebollaAppGroup") as? String,
           let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
     else { return nil }
     return strdup(url.path)
@@ -478,15 +478,15 @@ public func peppercornShimSharedDir() -> UnsafeMutablePointer<CChar>? {
 private var hostTimer: DispatchSourceTimer?
 
 /// Runs in the containing app: add or remove the File Provider domain.
-@_cdecl("peppercorn_shim_host")
-public func peppercornShimHost(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>, _ displayName: UnsafePointer<CChar>, _ pollSeconds: Double) -> Int32 {
+@_cdecl("cebolla_shim_host")
+public func cebollaShimHost(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>, _ displayName: UnsafePointer<CChar>, _ pollSeconds: Double) -> Int32 {
     let command = String(cString: cmd)
     relaunchThroughLaunchServicesIfNeeded(command)
     let domain = NSFileProviderDomain(
         identifier: NSFileProviderDomainIdentifier(rawValue: String(cString: domainId)),
         displayName: String(cString: displayName))
     func fail(_ what: String, _ error: Error) -> Never {
-        FileHandle.standardError.write(Data("peppercorn: \(what) failed: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("cebolla: \(what) failed: \(error)\n".utf8))
         exit(1)
     }
     if command == "run" {
@@ -554,22 +554,22 @@ public func peppercornShimHost(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePo
 private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
     let env = ProcessInfo.processInfo.environment
     guard let bundleId = Bundle.main.bundleIdentifier else { return }
-    if env["PEPPERCORN_RELAUNCHED"] != nil { return }
+    if env["CEBOLLA_RELAUNCHED"] != nil { return }
     if env["XPC_SERVICE_NAME"]?.hasPrefix("application.\(bundleId).") == true { return }
 
-    let out = FileManager.default.temporaryDirectory.appendingPathComponent("peppercorn-\(UUID().uuidString).out")
+    let out = FileManager.default.temporaryDirectory.appendingPathComponent("cebolla-\(UUID().uuidString).out")
     FileManager.default.createFile(atPath: out.path, contents: nil)
     defer { try? FileManager.default.removeItem(at: out) }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     if command == "run" {
-        open.arguments = ["-n", "--env", "PEPPERCORN_RELAUNCHED=1", Bundle.main.bundlePath, "--args", command]
+        open.arguments = ["-n", "--env", "CEBOLLA_RELAUNCHED=1", Bundle.main.bundlePath, "--args", command]
         do { try open.run() } catch { return }
         open.waitUntilExit()
         print("started in the background (quit it with: pkill -f '\(Bundle.main.bundlePath)/Contents/MacOS')")
         exit(open.terminationStatus)
     }
-    open.arguments = ["-n", "-W", "--stdout", out.path, "--stderr", out.path, "--env", "PEPPERCORN_RELAUNCHED=1",
+    open.arguments = ["-n", "-W", "--stdout", out.path, "--stderr", out.path, "--env", "CEBOLLA_RELAUNCHED=1",
                       Bundle.main.bundlePath, "--args", command]
     open.standardError = FileHandle.nullDevice  // `open -W` complains if the app has already exited
     do { try open.run() } catch { return }
@@ -583,5 +583,5 @@ private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
     }
     // Not `write(_:)`: that raises an Objective-C exception if stdout is a closed pipe.
     try? FileHandle.standardOutput.write(contentsOf: data)
-    exit(String(data: data, encoding: .utf8)?.contains("peppercorn: \(command) failed") == true ? 1 : 0)
+    exit(String(data: data, encoding: .utf8)?.contains("cebolla: \(command) failed") == true ? 1 : 0)
 }

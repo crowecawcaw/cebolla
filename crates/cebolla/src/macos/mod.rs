@@ -1,7 +1,7 @@
 //! macOS backend: File Provider (NSFileProviderReplicatedExtension).
 //!
 //! The Objective-C facing classes live in `shim.swift`, compiled by build.rs
-//! and linked into the same binary. The shim calls [`peppercorn_call`] with a
+//! and linked into the same binary. The shim calls [`cebolla_call`] with a
 //! method name and JSON arguments; the work runs as a Tokio task and the
 //! reply comes back through a callback.
 
@@ -35,11 +35,11 @@ static MONITOR: OnceLock<Arc<Monitor>> = OnceLock::new();
 const RESTART_EVERY: Duration = Duration::from_secs(10);
 
 extern "C" {
-    fn peppercorn_shim_signal();
-    fn peppercorn_shim_resolved(kind: c_int);
-    fn peppercorn_shim_log(msg: *const c_char);
-    fn peppercorn_shim_shared_dir() -> *mut c_char;
-    fn peppercorn_shim_host(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char, poll_seconds: f64) -> c_int;
+    fn cebolla_shim_signal();
+    fn cebolla_shim_resolved(kind: c_int);
+    fn cebolla_shim_log(msg: *const c_char);
+    fn cebolla_shim_shared_dir() -> *mut c_char;
+    fn cebolla_shim_host(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char, poll_seconds: f64) -> c_int;
     fn NSExtensionMain(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn _NSGetArgc() -> *mut c_int;
     fn _NSGetArgv() -> *mut *mut *mut c_char;
@@ -48,12 +48,12 @@ extern "C" {
 
 fn log(msg: &str) {
     if let Ok(c) = CString::new(msg) {
-        unsafe { peppercorn_shim_log(c.as_ptr()) }
+        unsafe { cebolla_shim_log(c.as_ptr()) }
     }
 }
 
 fn signal() {
-    unsafe { peppercorn_shim_signal() }
+    unsafe { cebolla_shim_signal() }
 }
 
 /// The serving process's status, published for the app to read.
@@ -68,7 +68,7 @@ fn monitor() -> &'static Arc<Monitor> {
                 ErrorKind::Unavailable => 2,
                 _ => 3,
             };
-            unsafe { peppercorn_shim_resolved(code) }
+            unsafe { cebolla_shim_resolved(code) }
         })
     })
 }
@@ -77,7 +77,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("peppercorn")
+            .thread_name("cebolla")
             .build()
             .expect("failed to start Tokio")
     })
@@ -91,10 +91,10 @@ pub(crate) fn shared_dir() -> Result<PathBuf> {
     if let Some(path) = FOUND.get() {
         return Ok(path.clone());
     }
-    let raw = unsafe { peppercorn_shim_shared_dir() };
+    let raw = unsafe { cebolla_shim_shared_dir() };
     if raw.is_null() {
         return Err(Error::other(
-            "no app group container: not running from a bundle built by peppercorn-bundle",
+            "no app group container: not running from a bundle built by cebolla-bundle",
         ));
     }
     let path = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
@@ -122,11 +122,11 @@ pub(crate) fn run(config: Config, factory: Factory) -> ! {
         std::process::exit(2)
     }
     if !exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
-        eprintln!("peppercorn: on macOS this binary must run from inside an app bundle that embeds the");
-        eprintln!("File Provider extension. Build one with `peppercorn-bundle`, then run the copy inside it.");
+        eprintln!("cebolla: on macOS this binary must run from inside an app bundle that embeds the");
+        eprintln!("File Provider extension. Build one with `cebolla-bundle`, then run the copy inside it.");
         std::process::exit(2)
     }
-    if cmd == "status" && std::env::var_os("PEPPERCORN_RELAUNCHED").is_none() {
+    if cmd == "status" && std::env::var_os("CEBOLLA_RELAUNCHED").is_none() {
         print!("{}", crate::status(CONFIG.get().expect("set above")));
     }
     if cmd == "unregister" {
@@ -135,7 +135,7 @@ pub(crate) fn run(config: Config, factory: Factory) -> ! {
         let _ = std::fs::remove_dir_all(CONFIG.get().expect("set above").state_dir());
     }
     let cmd = CString::new(cmd).unwrap();
-    let code = unsafe { peppercorn_shim_host(cmd.as_ptr(), domain_id.as_ptr(), display_name.as_ptr(), poll_seconds) };
+    let code = unsafe { cebolla_shim_host(cmd.as_ptr(), domain_id.as_ptr(), display_name.as_ptr(), poll_seconds) };
     std::process::exit(code)
 }
 
@@ -146,7 +146,7 @@ async fn engine() -> Result<Arc<Engine>> {
         .get_or_try_init(|| async {
             let factory = FACTORY.get().ok_or_else(|| Error::other("not running as the extension"))?;
             let fs = factory().await.map_err(|e| {
-                log(&format!("peppercorn: backend failed to start: {e}"));
+                log(&format!("cebolla: backend failed to start: {e}"));
                 monitor().failed(Operation::Start, None, &e);
                 restart_later();
                 match e {
@@ -391,15 +391,9 @@ static CANCEL: Mutex<Option<HashMap<u64, oneshot::Sender<()>>>> = Mutex::new(Non
 /// Called by the Swift shim to start a request. `done` is called exactly once,
 /// from another thread, with a JSON string (`{"ok": ...}` or `{"err": {...}}`)
 /// that is only valid during the call. `progress` may be called any number of
-/// times before that. Returns a handle for [`peppercorn_cancel`].
+/// times before that. Returns a handle for [`cebolla_cancel`].
 #[no_mangle]
-pub unsafe extern "C" fn peppercorn_call(
-    method: *const c_char,
-    args: *const c_char,
-    ctx: *mut c_void,
-    done: Done,
-    progress: Progress,
-) -> u64 {
+pub unsafe extern "C" fn cebolla_call(method: *const c_char, args: *const c_char, ctx: *mut c_void, done: Done, progress: Progress) -> u64 {
     let method = CStr::from_ptr(method).to_string_lossy().into_owned();
     let args = CStr::from_ptr(args).to_string_lossy().into_owned();
     let ctx = Ctx(ctx);
@@ -429,7 +423,7 @@ pub unsafe extern "C" fn peppercorn_call(
             Ok(v) => json!({ "ok": v }),
             Err(e) => {
                 if !matches!(e.kind, "not_found" | "anchor_expired" | "cancelled") {
-                    log(&format!("peppercorn: {method} failed: {}", e.message));
+                    log(&format!("cebolla: {method} failed: {}", e.message));
                 }
                 json!({ "err": { "kind": e.kind, "message": e.message, "existing": e.existing } })
             }
@@ -442,7 +436,7 @@ pub unsafe extern "C" fn peppercorn_call(
 
 /// The system no longer wants the result of a request.
 #[no_mangle]
-pub extern "C" fn peppercorn_cancel(request: u64) {
+pub extern "C" fn cebolla_cancel(request: u64) {
     let sender = CANCEL.lock().unwrap().as_mut().and_then(|map| map.remove(&request));
     if let Some(sender) = sender {
         let _ = sender.send(());
@@ -466,7 +460,7 @@ struct WirePendingSet {
 
 /// The shim read the system's queue of items waiting to sync.
 #[no_mangle]
-pub unsafe extern "C" fn peppercorn_pending(json: *const c_char) {
+pub unsafe extern "C" fn cebolla_pending(json: *const c_char) {
     let Ok(set) = serde_json::from_slice::<WirePendingSet>(CStr::from_ptr(json).to_bytes()) else {
         return;
     };

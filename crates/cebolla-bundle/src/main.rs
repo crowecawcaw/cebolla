@@ -1,11 +1,11 @@
-//! Wraps a binary built on `peppercorn` into the bundle macOS requires:
+//! Wraps a binary built on `cebolla` into the bundle macOS requires:
 //!
 //! ```text
 //! Name.app/Contents/MacOS/<bin>                                    (registers the domain)
 //! Name.app/Contents/PlugIns/NameFileProvider.appex/Contents/MacOS/<bin>   (serves files)
 //! ```
 //!
-//! Both are the same executable; `peppercorn::run` works out which role it has.
+//! Both are the same executable; `cebolla::run` works out which role it has.
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-usage: peppercorn-bundle --bin <path> --name <Name> --bundle-id <com.example.app> --team <TEAMID>
+usage: cebolla-bundle --bin <path> --name <Name> --bundle-id <com.example.app> --team <TEAMID>
                       --identity <codesign identity> [--out <dir>] [--sandbox-home-rw <relative dir>]...
 
   --identity         Name or SHA-1 of a signing identity (see `security find-identity -v -p codesigning`)
@@ -115,7 +115,7 @@ fn run() -> Result<PathBuf, String> {
     fs::copy(&a.bin, appex.join("Contents/MacOS").join(&exe)).map_err(io)?;
 
     // Read at run time to find the container the app and the extension share.
-    let group_key = format!("  <key>PeppercornAppGroup</key><string>{}</string>\n", xml(&group));
+    let group_key = format!("  <key>CebollaAppGroup</key><string>{}</string>\n", xml(&group));
     let app_info = common_info(&a.bundle_id, &a.name, &exe, "APPL") + "  <key>LSUIElement</key><true/>\n" + &group_key;
     fs::write(app.join("Contents/Info.plist"), plist(&app_info)).map_err(io)?;
 
@@ -123,7 +123,7 @@ fn run() -> Result<PathBuf, String> {
         + &group_key
         + &format!(
             "  <key>NSExtension</key>\n  <dict>\n    <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>\n    \
-             <key>NSExtensionPrincipalClass</key><string>PeppercornFileProviderExtension</string>\n    \
+             <key>NSExtensionPrincipalClass</key><string>CebollaFileProviderExtension</string>\n    \
              <key>NSExtensionFileProviderSupportsEnumeration</key><true/>\n    \
              <key>NSExtensionFileProviderDocumentGroup</key><string>{}</string>\n  </dict>\n",
             xml(&group)
@@ -145,7 +145,7 @@ fn run() -> Result<PathBuf, String> {
         ext_ent += "  </array>\n";
     }
 
-    let tmp = env::temp_dir().join(format!("peppercorn-bundle-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("cebolla-bundle-{}", std::process::id()));
     fs::create_dir_all(&tmp).map_err(io)?;
     let ext_ent_path = tmp.join("extension.entitlements");
     let app_ent_path = tmp.join("app.entitlements");
@@ -162,7 +162,7 @@ fn main() {
     match run() {
         Ok(exe) => println!("{}", exe.display()),
         Err(e) => {
-            eprintln!("peppercorn-bundle: {e}");
+            eprintln!("cebolla-bundle: {e}");
             exit(1)
         }
     }

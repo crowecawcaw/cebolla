@@ -16,11 +16,11 @@ use aws_sdk_s3::{
     types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
     Client,
 };
-use futures_util::{stream, StreamExt, TryStreamExt};
-use peppercorn::{
+use cebolla::{
     path::{split, DirEntry, PathBackend},
     Content, Error, Metadata, Page, Reader, Result,
 };
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     io,

@@ -1,9 +1,9 @@
 [package]
-name = "peppercorn"
+name = "cebolla"
 version = "0.0.1"
 edition = "2021"
 description = "Implement one async trait, get an OS-native cloud-files integration (macOS File Provider; Windows and Linux planned)"
-repository = "https://github.com/crowecawcaw/peppercorn"
+repository = "https://github.com/crowecawcaw/cebolla"
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

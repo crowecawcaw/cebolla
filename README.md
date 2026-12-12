@@ -1,4 +1,4 @@
-# peppercorn
+# cebolla
 
 Implement one small async Rust trait; get an OS-native "cloud files"
 integration: files appear in Finder, download on demand, and local edits are
@@ -15,7 +15,7 @@ Pick the trait that matches how your storage addresses things.
 it in `ByPath`, which gives the OS identifiers that survive renames.
 
 ```rust
-use peppercorn::{path::{ByPath, DirEntry, PathBackend}, Config, Content, Metadata, Page, Reader, Result};
+use cebolla::{path::{ByPath, DirEntry, PathBackend}, Config, Content, Metadata, Page, Reader, Result};
 use std::ops::Range;
 
 struct MyStore { /* ... */ }
@@ -30,7 +30,7 @@ impl PathBackend for MyStore {
 
 fn main() {
     let config = Config::new("account-1", "My Drive");
-    peppercorn::run(config, |config| async move { Ok(ByPath::new(MyStore::connect().await?, &config)) });
+    cebolla::run(config, |config| async move { Ok(ByPath::new(MyStore::connect().await?, &config)) });
 }
 ```
 
@@ -64,7 +64,7 @@ For the app's own UI (a menu bar icon, a sync window), any process of the
 application can ask what the mount is doing:
 
 ```rust
-let status = peppercorn::status(&config);
+let status = cebolla::status(&config);
 status.state();        // Idle, Syncing, Offline or NeedsAttention
 status.uploading();    // files, bytes_done, bytes_total (same for downloading())
 status.transfers;      // what the backend is reading or writing right now
@@ -74,7 +74,7 @@ status.problem;        // what is wrong with the backend as a whole, if anything
 status.last_checked;   // when remote changes were last looked for
 status.known;          // files, folders and bytes the OS has been shown
 
-let _watcher = peppercorn::watch_status(&config, |status| update_icon(status.state()));
+let _watcher = cebolla::watch_status(&config, |status| update_icon(status.state()));
 ```
 
 The serving process keeps a small file up to date and these read it, so they
@@ -92,19 +92,19 @@ account), is yours to add.
   run against a local [RustFS](https://github.com/rustfs/rustfs) server, which
   they start and stop themselves: put the `rustfs` binary on `PATH`, at
   `target/tools/rustfs`, or point `RUSTFS_BIN` at it.
-- [`crates/peppercorn/examples/dirfs.rs`](crates/peppercorn/examples/dirfs.rs):
-  a local directory (`~/PeppercornDemo`) served as if it were remote. A
+- [`crates/cebolla/examples/dirfs.rs`](crates/cebolla/examples/dirfs.rs):
+  a local directory (`~/CebollaDemo`) served as if it were remote. A
   `Backend`, with inode numbers as ids.
 
 ## macOS
 
 macOS only loads a File Provider from a signed app extension inside an app
-bundle. `peppercorn-bundle` builds that from a single binary: the same
+bundle. `cebolla-bundle` builds that from a single binary: the same
 executable is the app (registers the drive) and the extension (serves it).
 
 ```sh
 cargo build --target aarch64-apple-darwin -p s3drive
-cargo run -p peppercorn-bundle -- \
+cargo run -p cebolla-bundle -- \
     --bin target/aarch64-apple-darwin/debug/s3drive \
     --name S3Drive --bundle-id com.example.s3drive \
     --team <TEAMID> --identity "Developer ID Application: ..." \
@@ -179,7 +179,7 @@ Implementation:
   and caps in size; `transfers` and `failures` are exact.
 - `watch_status` checks the status file twice a second rather than being notified.
 - The `status` command relaunches the app through LaunchServices; run in a
-  tight loop it makes macOS restart the extension. Use `peppercorn::status`.
+  tight loop it makes macOS restart the extension. Use `cebolla::status`.
 - State is JSON rewritten in full on every change.
 - Symlinks are not synced.
 - The S3 example has been run against RustFS, not against AWS itself. Part
@@ -190,10 +190,10 @@ Implementation:
 
 ## Layout
 
-- `crates/peppercorn/src/lib.rs`: public API (`Backend`, `Config`, `run`).
-- `crates/peppercorn/src/path.rs`: `PathBackend` and the `ByPath` adapter.
-- `crates/peppercorn/src/engine.rs`: platform-independent core (snapshot, change log).
-- `crates/peppercorn/src/status.rs`: the status report and the monitor that fills it in.
-- `crates/peppercorn/src/macos/`: File Provider backend; `shim.swift` is compiled by `build.rs`.
-- `crates/peppercorn-bundle`: packaging and signing.
+- `crates/cebolla/src/lib.rs`: public API (`Backend`, `Config`, `run`).
+- `crates/cebolla/src/path.rs`: `PathBackend` and the `ByPath` adapter.
+- `crates/cebolla/src/engine.rs`: platform-independent core (snapshot, change log).
+- `crates/cebolla/src/status.rs`: the status report and the monitor that fills it in.
+- `crates/cebolla/src/macos/`: File Provider backend; `shim.swift` is compiled by `build.rs`.
+- `crates/cebolla-bundle`: packaging and signing.
 - `examples/s3drive`: the S3 example application.

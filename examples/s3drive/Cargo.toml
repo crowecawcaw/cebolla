@@ -2,11 +2,11 @@
 name = "s3drive"
 version = "0.0.1"
 edition = "2021"
-description = "Example peppercorn application: an S3 bucket as a drive"
+description = "Example cebolla application: an S3 bucket as a drive"
 publish = false
 
 [dependencies]
-peppercorn = { path = "../../crates/peppercorn" }
+cebolla = { path = "../../crates/cebolla" }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "sigv4a"] }
 futures-util = "0.3"

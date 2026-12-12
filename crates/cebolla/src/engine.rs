@@ -771,7 +771,7 @@ impl EmptyFile {
     async fn new() -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("peppercorn-empty-{}-{n}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("cebolla-empty-{}-{n}", std::process::id()));
         tokio::fs::write(&path, b"").await?;
         Ok(EmptyFile(path))
     }
@@ -1050,7 +1050,7 @@ mod tests {
         let fs = Arc::new(MemFs::default());
         fs.put("a", &ItemId::root(), "a.bin", Kind::File, &vec![7u8; 600_000]);
         let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
-        let dest = std::env::temp_dir().join(format!("peppercorn-fetch-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("cebolla-fetch-{}", std::process::id()));
         let last = Mutex::new((0, 0));
         let entry = engine
             .fetch(&ItemId::new("a"), &dest, &|done, total| *last.lock().unwrap() = (done, total))
@@ -1065,7 +1065,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_survives_a_restart() {
         let root = ItemId::root();
-        let file = std::env::temp_dir().join(format!("peppercorn-test-{}.json", std::process::id()));
+        let file = std::env::temp_dir().join(format!("cebolla-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let fs = Arc::new(MemFs::default());
         fs.put("a", &root, "a.txt", Kind::File, b"one");
@@ -1100,7 +1100,7 @@ mod tests {
         assert_eq!((status().known.files, status().known.dirs, status().known.bytes), (1, 1, 1000));
 
         // A download shows up, with its path, while it runs.
-        let dest = std::env::temp_dir().join(format!("peppercorn-status-fetch-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("cebolla-status-fetch-{}", std::process::id()));
         let during = Mutex::new(None);
         let watch = |_done: u64, _total: u64| *during.lock().unwrap() = Some(status());
         engine.fetch(&ItemId::new("b"), &dest, &watch).await.unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
             }
         }
         let engine = Engine::new(Arc::new(Slow), None, Monitor::in_memory()).await;
-        let file = std::env::temp_dir().join(format!("peppercorn-upload-{}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("cebolla-upload-{}", std::process::id()));
         std::fs::write(&file, [1u8; 400]).unwrap();
         let seen = Mutex::new(Vec::new());
         let during = Mutex::new(Vec::new());

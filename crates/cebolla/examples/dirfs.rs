@@ -1,11 +1,11 @@
-//! Demo backend: serves a plain local directory (`~/PeppercornDemo`) as if it
+//! Demo backend: serves a plain local directory (`~/CebollaDemo`) as if it
 //! were a remote drive. Edit files there to simulate remote changes.
 //!
 //! Items are identified by inode number, which survives renames and moves.
 //!
 //! This is a [`Backend`] rather than a `PathBackend` because inodes give it
-//! real stable ids, so renames made in `~/PeppercornDemo` show up as renames.
-use peppercorn::{Backend, Config, Content, Entry, Error, ItemId, Metadata, Page, Reader, Result};
+//! real stable ids, so renames made in `~/CebollaDemo` show up as renames.
+use cebolla::{Backend, Config, Content, Entry, Error, ItemId, Metadata, Page, Reader, Result};
 use std::{
     collections::HashMap,
     fs, io,
@@ -199,6 +199,6 @@ fn real_home() -> PathBuf {
 }
 
 fn main() {
-    let config = Config::new("demo", "Peppercorn Demo").poll_interval(Some(Duration::from_secs(2)));
-    peppercorn::run(config, |_| async { DirFs::new(real_home().join("PeppercornDemo")) })
+    let config = Config::new("demo", "Cebolla Demo").poll_interval(Some(Duration::from_secs(2)));
+    cebolla::run(config, |_| async { DirFs::new(real_home().join("CebollaDemo")) })
 }

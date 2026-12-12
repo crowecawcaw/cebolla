@@ -23,11 +23,11 @@ fn main() {
     };
     let sdk = xcrun(&["--sdk", "macosx", "--show-sdk-path"]);
     let swiftc = xcrun(&["--find", "swiftc"]);
-    let lib = out_dir.join("libpeppercorn_shim.a");
+    let lib = out_dir.join("libcebolla_shim.a");
 
     let mut cmd = Command::new(&swiftc);
     cmd.args(["-parse-as-library", "-emit-library", "-static", "-wmo", "-O"])
-        .args(["-module-name", "PeppercornShim"])
+        .args(["-module-name", "CebollaShim"])
         .args(["-target", &format!("{arch}-apple-macosx11.0")])
         .args(["-sdk", &sdk])
         .arg("src/macos/shim.swift")
@@ -37,7 +37,7 @@ fn main() {
     assert!(status.success(), "swiftc failed to compile the File Provider shim");
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static:+whole-archive=peppercorn_shim");
+    println!("cargo:rustc-link-lib=static:+whole-archive=cebolla_shim");
     // Swift runtime: the system dylibs, via the SDK's stubs.
     println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
     // The toolchain's static compatibility shims are autolinked too. Expose only

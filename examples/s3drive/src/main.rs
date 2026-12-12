@@ -11,7 +11,7 @@
 //! extension, a separate sandboxed process that sees neither the app's
 //! environment nor `~/.aws`. So the settings go into the directory the two
 //! share. (A real app would put the secret in the keychain instead.)
-use peppercorn::{path::ByPath, Config, Error, Result};
+use cebolla::{path::ByPath, Config, Error, Result};
 use s3drive::s3::{Settings, S3};
 use std::{env, path::PathBuf, time::Duration};
 
@@ -59,12 +59,12 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("watch") {
         // What an app would drive its menu bar icon from.
-        let _watcher = peppercorn::watch_status(&config, |status| println!("{status}"));
+        let _watcher = cebolla::watch_status(&config, |status| println!("{status}"));
         loop {
             std::thread::park();
         }
     }
-    peppercorn::run(config, |config| async move {
+    cebolla::run(config, |config| async move {
         let file = settings_file(&config)?;
         // Not configured yet: nothing can work until the user does something.
         let bytes =
