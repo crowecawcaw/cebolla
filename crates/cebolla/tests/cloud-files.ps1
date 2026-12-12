@@ -24,14 +24,14 @@ function Wait-Until([scriptblock] $test) {
 }
 
 # ReplaceFile can generate a delete notification for the old placeholder.
-# Wait for the replacement to be uploaded and converted before the next edit.
+# Check the resulting bytes. Windows can hide the placeholder reparse tag
+# from applications. The subsequent rename exercises the new identity.
 function Wait-ForSave([string] $expected) {
-    Write-Host "Verifying $expected after replacement"
+    Write-Host "Checking saved text: $expected"
     if ([IO.File]::ReadAllText("$root/local") -ne $expected) { throw 'Local replacement failed' }
     Wait-Until {
         try {
-            [IO.File]::ReadAllText("$source/local") -eq $expected -and
-                ([IO.File]::GetAttributes("$root/local") -band [IO.FileAttributes]::ReparsePoint)
+            [IO.File]::ReadAllText("$source/local") -eq $expected
         } catch [IO.FileNotFoundException] {
             $false
         }
