@@ -34,6 +34,15 @@ try {
     Wait-Until { Test-Path "$source/local" }
     [IO.File]::WriteAllText("$root/local", 'edited')
     Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'edited' }
+    # Editors save a temporary file beside the document and replace it.
+    # Exercise both Windows replace APIs against a synced placeholder.
+    [IO.File]::WriteAllText("$root/save.tmp", 'replacement')
+    [IO.File]::Move("$root/save.tmp", "$root/local", $true)
+    Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'replacement' }
+    [IO.File]::WriteAllText("$root/save.tmp", 'second save')
+    [IO.File]::Replace("$root/save.tmp", "$root/local", [NullString]::Value)
+    Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'second save' }
+    if ((Test-Path "$root/save.tmp") -or (Test-Path "$source/save.tmp")) { throw 'Leftover temporary file' }
     Rename-Item "$root/local" renamed
     Wait-Until { Test-Path "$source/renamed" }
     Start-Sleep -Seconds 3

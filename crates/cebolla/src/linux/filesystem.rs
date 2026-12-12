@@ -199,6 +199,88 @@ impl Files {
         self.listed = None;
         self.run(self.engine()?.remove(&e.id))
     }
+    fn rename_item(&mut self, parent: u64, old: &OsStr, to: u64, new: &OsStr, flags: u32) -> Result<()> {
+        if flags & !libc::RENAME_NOREPLACE != 0 {
+            return Err(libc::EOPNOTSUPP);
+        }
+        self.listed = None;
+        let src = self.child(parent, old)?;
+        if src.metadata.read_only {
+            return Err(libc::EACCES);
+        }
+        match self.child(to, new) {
+            Err(libc::ENOENT) => {
+                self.run(
+                    self.engine()?
+                        .modify(&src.id, Some(name(new)?), Some(self.id(to)?), None, &|_, _| {}),
+                )?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(_) if flags & libc::RENAME_NOREPLACE != 0 => Err(libc::EEXIST),
+            Ok(dst) if dst.id == src.id => Ok(()),
+            Ok(dst) => self.replace_file(&src, &dst),
+        }
+    }
+
+    // A backend rename never overwrites. Preserve the document's remote ID,
+    // then remove the temporary item only after the upload succeeds.
+    fn replace_file(&mut self, src: &Entry, dst: &Entry) -> Result<()> {
+        match (src.is_dir(), dst.is_dir()) {
+            (true, true) => return Err(libc::EOPNOTSUPP),
+            (false, true) => return Err(libc::EISDIR),
+            (true, false) => return Err(libc::ENOTDIR),
+            _ => {}
+        }
+        if dst.metadata.read_only {
+            return Err(libc::EACCES);
+        }
+        let ino = self.inode(&src.id);
+        let target = self.inode(&dst.id);
+        if self.edits.contains_key(&target) {
+            return Err(libc::EBUSY);
+        }
+        let engine = self.engine()?;
+        let copy;
+        let path = if let Some(edit) = self.edits.get(&ino) {
+            edit.file.path()
+        } else {
+            copy = NamedTempFile::new_in(&self.state).map_err(io)?;
+            let fetched = self.run(engine.fetch(&src.id, copy.path(), &|_, _| {}))?;
+            if copy.as_file().metadata().map_err(io)?.len() != fetched.metadata.size {
+                return Err(libc::EIO);
+            }
+            copy.path()
+        };
+        // Detect remote changes during the download and upload. The backend
+        // has no conditional write/delete, so these are best-effort checks.
+        let check = |entry: &Entry| {
+            let current = self.run(engine.stat(&entry.id))?;
+            if !crate::engine::same(entry, &current) {
+                return Err(libc::EAGAIN);
+            }
+            Ok(())
+        };
+        check(src)?;
+        check(dst)?;
+        self.run(engine.modify(&dst.id, None, None, Some(path), &|_, _| {}))?;
+        check(src)?;
+        self.run(engine.remove(&src.id))?;
+
+        // Linux moves the source dentry. Open descriptors and subsequent
+        // lookups at the new name must now address the destination backend ID.
+        self.inodes.remove(&src.id);
+        self.inodes.insert(dst.id.clone(), ino);
+        self.ids[(ino - 1) as usize] = dst.id.clone();
+        if let Some(edit) = self.edits.get_mut(&ino) {
+            edit.dirty = false;
+            if edit.writers == 0 {
+                self.edits.remove(&ino);
+            }
+        }
+        Ok(())
+    }
+
     fn stage(&mut self, ino: u64, empty: bool) -> Result<&mut Edit> {
         if !self.edits.contains_key(&ino) {
             let e = self.stat(ino)?;
@@ -336,21 +418,7 @@ impl Filesystem for Files {
         done(r, self.remove(p, n, true))
     }
     fn rename(&mut self, _: &Request, p: u64, n: &OsStr, to: u64, new: &OsStr, flags: u32, r: ReplyEmpty) {
-        done(
-            r,
-            (|| {
-                if flags & !libc::RENAME_NOREPLACE != 0 {
-                    return Err(libc::EOPNOTSUPP);
-                }
-                self.listed = None;
-                let e = self.child(p, n)?;
-                if e.metadata.read_only {
-                    return Err(libc::EACCES);
-                }
-                self.run(self.engine()?.modify(&e.id, Some(name(new)?), Some(self.id(to)?), None, &|_, _| {}))?;
-                Ok(())
-            })(),
-        )
+        done(r, self.rename_item(p, n, to, new, flags))
     }
     fn create(&mut self, _: &Request, p: u64, n: &OsStr, _: u32, _: u32, flags: i32, r: ReplyCreate) {
         self.listed = None;
