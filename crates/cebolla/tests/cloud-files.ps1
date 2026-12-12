@@ -15,12 +15,19 @@ function Wait-Until([scriptblock] $test) {
         if (& $test) { return }
         Start-Sleep -Milliseconds 150
     }
+    foreach ($dir in @($root, $source)) {
+        Get-ChildItem -Force $dir | ForEach-Object {
+            Write-Host "$($_.FullName) $($_.Length) $($_.Attributes)"
+        }
+    }
     throw "Timeout waiting for $test"
 }
 
 # ReplaceFile can generate a delete notification for the old placeholder.
 # Wait for the replacement to be uploaded and converted before the next edit.
 function Wait-ForSave([string] $expected) {
+    Write-Host "Verifying $expected after replacement"
+    if ([IO.File]::ReadAllText("$root/local") -ne $expected) { throw 'Local replacement failed' }
     Wait-Until {
         try {
             [IO.File]::ReadAllText("$source/local") -eq $expected -and

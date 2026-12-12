@@ -34,6 +34,18 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update
       - run: cargo +stable fmt --all -- --check
+      - name: Exercise Windows placeholders
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Service cldflt -ErrorAction SilentlyContinue) {
+            cargo +stable build --locked -p cebolla --example dirfs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./crates/cebolla/tests/cloud-files.ps1
+            cargo +stable test --locked -p cebolla --test mount -- --login
+          } else {
+            Write-Warning "Cloud Files filter unavailable on this runner"
+          }
       - name: Install RustFS for S3 roundtrips
         shell: pwsh
         run: |
@@ -53,13 +65,3 @@ jobs:
             --bundle-id org.example.cebolla --team TEST000000 --identity - --out target
           plutil -lint target/Demo.app/Contents/Library/LaunchAgents/cebolla.plist
           codesign --verify --deep target/Demo.app
-      - name: Exercise Windows placeholders
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (Get-Service cldflt -ErrorAction SilentlyContinue) {
-            ./crates/cebolla/tests/cloud-files.ps1
-            cargo +stable test --locked -p cebolla --test mount -- --login
-          } else {
-            Write-Warning "Cloud Files filter unavailable on this runner"
-          }
