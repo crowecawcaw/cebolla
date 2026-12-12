@@ -1,15 +1,19 @@
-//! Foreground Windows Cloud Files provider. The registered directory outlives
+//! Windows Cloud Files provider. The registered directory outlives
 //! the connection, so hydrated data remains usable when the provider exits.
 mod callbacks;
 mod placeholders;
 
-use crate::{engine::Engine, status::Monitor, Backend, Config, Entry, Error, ItemId, Notifier, Result};
+use crate::{
+    engine::Engine,
+    lifecycle::Factory,
+    status::{Monitor, Operation},
+    Config, Entry, Error, ItemId, Mount, Notifier, Result,
+};
 use std::{
     collections::HashMap,
     fs,
-    future::Future,
     mem::size_of,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
@@ -33,7 +37,7 @@ fn check(hr: i32) -> Result<()> {
     }
 }
 
-fn register(root: &Path, config: &Config) -> Result<()> {
+fn register_root(root: &Path, config: &Config) -> Result<()> {
     let name = wide(Path::new(&config.display_name));
     let version = wide(Path::new(env!("CARGO_PKG_VERSION")));
     let registration = CF_SYNC_REGISTRATION {
@@ -112,13 +116,18 @@ impl Provider {
         }
     }
 
-    async fn serve(&self, interval: Option<Duration>) -> Result<()> {
+    async fn connected(&self, mount: &Mount, key: CF_CONNECTION_KEY) -> Result<()> {
+        check(unsafe { CfUpdateSyncProviderStatus(key, CF_PROVIDER_STATUS_IDLE) })?;
+        let interval = mount.config.poll_interval;
         let wake = Arc::new(Notify::new());
         let signal = wake.clone();
         self.engine.backend().watch(Notifier(Arc::new(move || signal.notify_one())));
 
         loop {
-            self.engine.poll_unless_newer_than(Duration::ZERO).await;
+            tokio::select! {
+                _ = stopped(mount) => return Ok(()),
+                _ = self.engine.poll_unless_newer_than(Duration::ZERO) => {}
+            }
             let next_poll = async {
                 match interval {
                     Some(delay) => tokio::time::sleep(delay).await,
@@ -127,10 +136,16 @@ impl Provider {
             };
             tokio::pin!(next_poll);
             loop {
+                if !mount.requested() {
+                    return Ok(());
+                }
+                let mut status = 0;
+                check(unsafe { CfQuerySyncProviderStatus(key, &mut status) })?;
                 if let Err(error) = self.reconcile().await {
                     eprintln!("cebolla: {error}");
                 }
                 tokio::select! {
+                    _ = stopped(mount) => return Ok(()),
                     _ = wake.notified() => break,
                     _ = &mut next_poll => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -140,32 +155,32 @@ impl Provider {
     }
 }
 
-pub(super) fn run<B: Backend, F: Future<Output = Result<B>>>(config: Config, make: impl Fn(Config) -> F) -> Result<()> {
-    let root = config.sync_root();
-    let cmd = std::env::args().nth(1).unwrap_or_else(|| "run".into());
-    if cmd == "status" {
-        println!("{}\n{}", root.display(), crate::status(&config));
-        return Ok(());
-    }
-    if !matches!(cmd.as_str(), "run" | "register" | "unregister") {
-        return Err(Error::other("expected run, register, unregister or status"));
-    }
-    fs::create_dir_all(config.state_dir())?;
-    let _lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(config.state_dir().join("provider.lock"))?;
+pub(crate) fn validate(config: &Config) -> Result<()> {
     let owner = config.state_dir().join("windows-domain");
-    if (cmd == "unregister" || owner.try_exists()?) && fs::read_to_string(&owner)? != config.domain_id {
+    if owner.try_exists()? && fs::read_to_string(owner)? != config.domain_id {
         return Err(Error::other("another domain owns this sync root"));
     }
-    if cmd == "unregister" {
-        check(unsafe { CfUnregisterSyncRoot(wide(&root).as_ptr()) })?;
-        fs::remove_file(owner)?;
-        return Ok(());
+    Ok(())
+}
+
+pub(crate) fn unregister(config: &Config) -> Result<()> {
+    let owner = config.state_dir().join("windows-domain");
+    if fs::read_to_string(&owner)? != config.domain_id {
+        return Err(Error::PermissionDenied);
     }
+    check(unsafe { CfUnregisterSyncRoot(wide(&config.sync_root()).as_ptr()) })?;
+    fs::remove_file(owner)?;
+    Ok(())
+}
+
+// Dropping Connection disconnects without removing hydrated files.
+pub(crate) fn disconnect(_: &Config) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn register(config: &Config) -> Result<()> {
+    let root = config.sync_root();
+    let owner = config.state_dir().join("windows-domain");
     fs::create_dir_all(&root)?;
     // Unregistration keeps hydrated files. Never mistake those (or an
     // unrelated directory) for new uploads on a later registration.
@@ -175,24 +190,76 @@ pub(super) fn run<B: Backend, F: Future<Output = Result<B>>>(config: Config, mak
             root.display()
         )));
     }
-    register(&root, &config)?;
+    register_root(&root, config)?;
     fs::write(owner, &config.domain_id)?;
-    println!("Sync root: {}", root.display());
-    if cmd == "register" {
-        return Ok(());
+    Ok(())
+}
+
+async fn stopped(mount: &Mount) {
+    while mount.requested() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
-        let monitor = Monitor::open(Some(config.state_dir().join("status.json")), |_| {});
-        let backend = make(config.clone()).await?;
-        let engine = Engine::new(Arc::new(backend), Some(config.state_dir().join("snapshot.json")), monitor).await;
-        let connection = Provider {
-            root,
-            engine,
-            runtime: Handle::current(),
-            reads: Mutex::default(),
+}
+
+async fn connect(mount: &Mount, make: &Factory, monitor: Arc<Monitor>) -> Result<Connection> {
+    let config = &mount.config;
+    let backend = make(config.clone()).await?;
+    let engine = Engine::new(backend, Some(config.state_dir().join("snapshot.json")), monitor).await;
+    Provider {
+        root: config.sync_root(),
+        engine,
+        runtime: Handle::current(),
+        reads: Mutex::default(),
+    }
+    .connect()
+}
+
+pub(crate) async fn serve(mount: &Mount, make: Factory) -> Result<()> {
+    let monitor = Monitor::open(Some(mount.config.state_dir().join("status.json")), |_| {});
+    let mut delay = Duration::from_secs(1);
+    while mount.requested() {
+        let result = tokio::select! {
+            _ = stopped(mount) => return Ok(()),
+            result = connect(mount, &make, monitor.clone()) => result,
+        };
+        let error = match result {
+            Ok(connection) => {
+                monitor.ok(Operation::Start, None);
+                delay = Duration::from_secs(1);
+                // Do not cancel a reconciliation in the middle of an upload.
+                match connection.provider.connected(mount, connection.key).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        monitor.failed(Operation::Start, None, &error);
+        tokio::select! {
+            _ = stopped(mount) => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
         }
-        .connect()?;
-        connection.provider.serve(config.poll_interval).await
-    })
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+    Ok(())
+}
+
+pub(crate) fn login(config: &Config, enable: bool) -> Result<()> {
+    // Pass paths as data, never as part of the PowerShell program.
+    let powershell =
+        PathBuf::from(std::env::var_os("SystemRoot").ok_or(Error::NotFound)?).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("login.ps1")])
+        .env("CEBOLLA_EXE", std::env::current_exe()?)
+        .env("CEBOLLA_DOMAIN", config.dir_name())
+        .env("CEBOLLA_LOGIN", if enable { "enable" } else { "disable" })
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::other(format!(
+            "Task Scheduler: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }

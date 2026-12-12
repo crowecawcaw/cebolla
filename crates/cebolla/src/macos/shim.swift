@@ -2,6 +2,7 @@
 // NSFileProviderReplicatedExtension callbacks and `cebolla_call` in Rust.
 import FileProvider
 import Foundation
+import ServiceManagement
 import UniformTypeIdentifiers
 
 private typealias DoneFn = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>) -> Void
@@ -475,77 +476,85 @@ public func cebollaShimSharedDir() -> UnsafeMutablePointer<CChar>? {
     return strdup(url.path)
 }
 
-private var hostTimer: DispatchSourceTimer?
-
-/// Runs in the containing app: add or remove the File Provider domain.
-@_cdecl("cebolla_shim_host")
-public func cebollaShimHost(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>, _ displayName: UnsafePointer<CChar>, _ pollSeconds: Double) -> Int32 {
+// CLI-only launch and status reporting. Embedded callers never dispatchMain,
+// exit or relaunch their UI from a mount operation.
+@_cdecl("cebolla_shim_prepare")
+public func cebollaShimPrepare(_ cmd: UnsafePointer<CChar>) {
     let command = String(cString: cmd)
     relaunchThroughLaunchServicesIfNeeded(command)
+    guard command == "status" else { return }
+    NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
+        if let error = error { print("cebolla: status failed: \(error)"); exit(1) }
+        if domains.isEmpty { print("no domains registered") }
+        let group = DispatchGroup()
+        for d in domains {
+            group.enter()
+            let done: (URL?, Error?) -> Void = { url, _ in
+                print("\(d.identifier.rawValue): \(d.displayName)  enabled=\(d.userEnabled) disconnected=\(d.isDisconnected)  \(url?.path ?? "(no location)")")
+                group.leave()
+            }
+            if let m = NSFileProviderManager(for: d) { m.getUserVisibleURL(for: .rootContainer, completionHandler: done) } else { done(nil, nil) }
+        }
+        group.notify(queue: .global()) { exit(0) }
+    }
+    dispatchMain()
+}
+
+// Called on Cebolla's control thread. Return a malloc'd error to Rust.
+@_cdecl("cebolla_shim_control")
+public func cebollaShimControl(_ cmd: UnsafePointer<CChar>, _ domainId: UnsafePointer<CChar>,
+                               _ displayName: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
+    let command = String(cString: cmd)
     let domain = NSFileProviderDomain(
         identifier: NSFileProviderDomainIdentifier(rawValue: String(cString: domainId)),
         displayName: String(cString: displayName))
-    func fail(_ what: String, _ error: Error) -> Never {
-        FileHandle.standardError.write(Data("cebolla: \(what) failed: \(error)\n".utf8))
-        exit(1)
+    if command == "enable" || command == "disable" {
+        guard #available(macOS 13.0, *) else { return strdup("Persistent mounts require macOS 13 or later") }
+        let agent = SMAppService.agent(plistName: "cebolla.plist")
+        do {
+            if command == "enable" {
+                if agent.status == .notRegistered { try agent.register() }
+                guard agent.status == .enabled else {
+                    return strdup("Enable the Cebolla login agent in System Settings > Login Items")
+                }
+            } else if agent.status != .notRegistered {
+                try agent.unregister()
+            }
+            return nil
+        } catch { return strdup(String(describing: error)) }
     }
-    if command == "run" {
-        // Stay alive as the drive's agent. macOS stops the extension when it is
-        // idle, so something has to wake it to look for remote changes.
-        NSFileProviderManager.add(domain) { error in
-            if let error = error { fail("run", error) }
-            guard pollSeconds > 0 else {
-                print("serving \(domain.identifier.rawValue)")
+    if command == "signal" {
+        NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { error in
+            if let error = error { NSLog("cebolla: signal failed: %@", String(describing: error)) }
+        }
+        return nil
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    var failure: Error?
+    let done: (Error?) -> Void = { failure = $0; semaphore.signal() }
+    if command == "remove" {
+        NSFileProviderManager.remove(domain, completionHandler: done)
+    } else {
+        NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
+            if let error = error { done(error); return }
+            let existing = domains.first { $0.identifier == domain.identifier }
+            if command == "connect" && existing == nil {
+                NSFileProviderManager.add(domain, completionHandler: done)
                 return
             }
-            print("serving \(domain.identifier.rawValue); checking for remote changes every \(pollSeconds)s")
-            let timer = DispatchSource.makeTimerSource(queue: .global())
-            timer.schedule(deadline: .now(), repeating: max(pollSeconds, 1))
-            timer.setEventHandler {
-                NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet) { _ in }
+            guard let current = existing, let manager = NSFileProviderManager(for: current) else {
+                done(nil)
+                return
             }
-            timer.resume()
-            hostTimer = timer
-        }
-    } else if command == "status" {
-        NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
-            if let error = error { fail("status", error) }
-            if domains.isEmpty { print("no domains registered") }
-            let group = DispatchGroup()
-            for d in domains {
-                group.enter()
-                let done: (URL?, Error?) -> Void = { url, _ in
-                    print("\(d.identifier.rawValue): \(d.displayName)  enabled=\(d.userEnabled) disconnected=\(d.isDisconnected)  \(url?.path ?? "(no location)")")
-                    group.leave()
-                }
-                if let m = NSFileProviderManager(for: d) { m.getUserVisibleURL(for: .rootContainer, completionHandler: done) } else { done(nil, nil) }
-            }
-            group.notify(queue: .global()) { exit(0) }
-        }
-    } else if command == "unregister" {
-        NSFileProviderManager.remove(domain) { error in
-            if let error = error { fail("unregister", error) }
-            print("removed domain \(domain.identifier.rawValue)")
-            exit(0)
-        }
-    } else {
-        NSFileProviderManager.add(domain) { error in
-            if let error = error { fail("register", error) }
-            guard let manager = NSFileProviderManager(for: domain) else {
-                print("registered domain \(domain.identifier.rawValue)")
-                exit(0)
-            }
-            manager.getUserVisibleURL(for: .rootContainer) { url, error in
-                if let url = url {
-                    print(url.path)
-                } else {
-                    print("registered domain \(domain.identifier.rawValue) (location not available yet)")
-                }
-                exit(0)
-            }
+            if command == "connect" && current.isDisconnected {
+                manager.reconnect(completionHandler: done)
+            } else if command == "disconnect" && !current.isDisconnected {
+                manager.disconnect(reason: "Sync stopped", options: [], completionHandler: done)
+            } else { done(nil) }
         }
     }
-    dispatchMain()
+    if semaphore.wait(timeout: .now() + 30) == .timedOut { return strdup("File Provider request timed out") }
+    return failure.flatMap { strdup(String(describing: $0)) }
 }
 
 /// fileproviderd only recognises the caller as the provider's app when it was
@@ -578,10 +587,10 @@ private func relaunchThroughLaunchServicesIfNeeded(_ command: String) {
     var data = Data()
     for _ in 0..<100 {
         data = (try? Data(contentsOf: out)) ?? Data()
-        if !data.isEmpty { break }
+        if !data.isEmpty || command != "status" { break }
         usleep(100_000)
     }
     // Not `write(_:)`: that raises an Objective-C exception if stdout is a closed pipe.
     try? FileHandle.standardOutput.write(contentsOf: data)
-    exit(String(data: data, encoding: .utf8)?.contains("cebolla: \(command) failed") == true ? 1 : 0)
+    exit(open.terminationStatus != 0 || String(data: data, encoding: .utf8)?.contains("cebolla: ") == true ? 1 : 0)
 }

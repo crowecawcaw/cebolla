@@ -21,3 +21,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+
+[[test]]
+name = "mount"
+harness = false

@@ -17,10 +17,11 @@ jobs:
           - os: windows-latest
             rustfs: windows-x86_64
             sha256: d8f58a799836d964bd16440a042028d870130288b7c0c0924471983027d8dce8
+    name: Test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update
       - run: cargo +stable fmt --all -- --check
       - name: Install RustFS for S3 roundtrips

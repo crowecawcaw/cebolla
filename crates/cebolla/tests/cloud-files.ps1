@@ -60,6 +60,11 @@ try {
     $provider = Start-Process $exe -ArgumentList run -WindowStyle Hidden -PassThru -RedirectStandardError "$base/restart.log"
     Wait-Until { Test-Path "$root/nested/item" }
     if (!(Test-Path "$source/nested/item")) { throw 'Replayed an offline delete' }
+    & $exe stop
+    if ($LASTEXITCODE -ne 0 -or !$provider.WaitForExit(5000)) { throw 'Provider did not stop' }
+    & $exe stop
+    if ($LASTEXITCODE -ne 0) { throw 'Second stop failed' }
+    if (!(Test-Path "$root/nested/item")) { throw 'Stop removed local data' }
     Write-Output 'Windows Cloud Files roundtrip passed'
 } finally {
     if ($provider -and !$provider.HasExited) { $provider.Kill(); $provider.WaitForExit() }

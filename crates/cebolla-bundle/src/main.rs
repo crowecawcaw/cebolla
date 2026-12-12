@@ -119,6 +119,21 @@ fn run() -> Result<PathBuf, String> {
     let app_info = common_info(&a.bundle_id, &a.name, &exe, "APPL") + "  <key>LSUIElement</key><true/>\n" + &group_key;
     fs::write(app.join("Contents/Info.plist"), plist(&app_info)).map_err(io)?;
 
+    // SMAppService registers this only on explicit persistent start. The
+    // executable resolves its containing bundle even when the app is moved.
+    let agents = app.join("Contents/Library/LaunchAgents");
+    fs::create_dir_all(&agents).map_err(io)?;
+    let agent = plist(&format!(
+        "  <key>Label</key><string>{}.cebolla</string>\n  \
+         <key>BundleProgram</key><string>Contents/MacOS/{}</string>\n  \
+         <key>ProgramArguments</key><array><string>{}</string><string>--cebolla-launch</string></array>\n  \
+         <key>KeepAlive</key><true/>\n  <key>ThrottleInterval</key><integer>10</integer>\n",
+        xml(&a.bundle_id),
+        xml(&exe),
+        xml(&exe)
+    ));
+    fs::write(agents.join("cebolla.plist"), agent).map_err(io)?;
+
     let ext_info = common_info(&format!("{}.fileprovider", a.bundle_id), &a.name, &exe, "XPC!")
         + &group_key
         + &format!(

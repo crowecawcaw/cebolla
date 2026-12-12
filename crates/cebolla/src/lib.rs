@@ -23,6 +23,8 @@
 //! Platforms: macOS File Provider and Windows Cloud Files API.
 
 mod engine;
+mod lifecycle;
+pub use lifecycle::{serve_if_needed, start, stop, Mount};
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod path;
@@ -429,6 +431,8 @@ pub struct Config {
     /// How often to look for remote changes. `None` disables polling; use
     /// [`Backend::watch`] instead.
     pub poll_interval: Option<Duration>,
+    /// Ask the OS to supervise a separate worker and start it at login.
+    pub persistent: bool,
 }
 
 impl Config {
@@ -437,10 +441,18 @@ impl Config {
             domain_id: domain_id.into(),
             display_name: display_name.into(),
             poll_interval: Some(Duration::from_secs(30)),
+            persistent: false,
         }
     }
     pub fn poll_interval(mut self, interval: Option<Duration>) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Keep serving after the host exits and at future logins. Defaults to
+    /// false. The executable must call [`serve_if_needed`] or [`run`] at launch.
+    pub fn persistent(mut self, enabled: bool) -> Self {
+        self.persistent = enabled;
         self
     }
 
@@ -522,45 +534,21 @@ pub fn watch_status(config: &Config, on_change: impl FnMut(Status) + Send + 'sta
     status::watch(config, on_change)
 }
 
-/// Entry point: call this from `main` and nothing else after it.
-///
-/// `make` builds the backend from the config. It is only invoked in the
-/// process that actually serves files, which on macOS is the File Provider
-/// extension, not the app; it is called again if it fails.
-///
-/// On macOS the same executable serves as the app (run it with `run`,
-/// `register`, `unregister` or `status`) and as the extension (launched by
-/// the system). On Windows, `run` registers the sync root and serves it in
-/// the foreground. `register`, `unregister` and `status` exit immediately.
+/// Optional CLI entry point. Dispatches OS launches and handles `run`,
+/// `start` (persistent), `stop`, `register`, `unregister` and `status`.
+/// GUI apps can use [`serve_if_needed`] and [`start`] instead.
 pub fn run<B, M, Fut>(config: Config, make: M) -> !
 where
     B: Backend,
     M: Fn(Config) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<B>> + Send + 'static,
 {
-    #[cfg(target_os = "macos")]
-    {
-        let for_make = config.clone();
-        macos::run(
-            config,
-            Box::new(move || {
-                let backend = make(for_make.clone());
-                Box::pin(async move { backend.await.map(|b| Arc::new(b) as Arc<dyn engine::DynBackend>) })
-            }),
-        )
+    let make = Arc::new(make);
+    let worker = make.clone();
+    serve_if_needed(&config, move |config| worker(config));
+    if let Err(error) = lifecycle::cli(config, move |config| make(config)) {
+        eprintln!("cebolla: {error}");
+        std::process::exit(1);
     }
-    #[cfg(windows)]
-    {
-        if let Err(error) = windows::run(config, make) {
-            eprintln!("cebolla: {error}");
-            std::process::exit(1);
-        }
-        std::process::exit(0)
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (config, make);
-        eprintln!("cebolla: this platform is not supported yet");
-        std::process::exit(1)
-    }
+    std::process::exit(0)
 }

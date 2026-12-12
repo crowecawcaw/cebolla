@@ -4,6 +4,7 @@ use super::*;
 use futures_util::future::{AbortHandle, Abortable};
 use std::{
     ffi::OsString,
+    future::Future,
     mem::{offset_of, size_of_val},
     os::windows::ffi::OsStringExt,
     panic::{catch_unwind, AssertUnwindSafe},

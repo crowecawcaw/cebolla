@@ -5,8 +5,8 @@
 //! method name and JSON arguments; the work runs as a Tokio task and the
 //! reply comes back through a callback.
 
-use crate::engine::{DynBackend, Engine};
 use crate::status::{Direction, Monitor, Operation, Pending};
+use crate::{engine::Engine, lifecycle::Factory, Mount};
 use crate::{Change, Config, Entry, Error, ErrorKind, ItemId, Notifier, Result};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,6 @@ use std::{
 };
 use tokio::sync::{oneshot, OnceCell};
 
-pub(crate) type Factory = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Arc<dyn DynBackend>>> + Send>> + Send + Sync>;
-
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static FACTORY: OnceLock<Factory> = OnceLock::new();
 static ENGINE: OnceCell<Arc<Engine>> = OnceCell::const_new();
@@ -39,7 +37,8 @@ extern "C" {
     fn cebolla_shim_resolved(kind: c_int);
     fn cebolla_shim_log(msg: *const c_char);
     fn cebolla_shim_shared_dir() -> *mut c_char;
-    fn cebolla_shim_host(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char, poll_seconds: f64) -> c_int;
+    fn cebolla_shim_prepare(cmd: *const c_char);
+    fn cebolla_shim_control(cmd: *const c_char, domain_id: *const c_char, display_name: *const c_char) -> *mut c_char;
     fn NSExtensionMain(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn _NSGetArgc() -> *mut c_int;
     fn _NSGetArgv() -> *mut *mut *mut c_char;
@@ -102,41 +101,102 @@ pub(crate) fn shared_dir() -> Result<PathBuf> {
     Ok(FOUND.get_or_init(|| PathBuf::from(path)).clone())
 }
 
-pub(crate) fn run(config: Config, factory: Factory) -> ! {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let in_extension = exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".appex"));
-    let domain_id = CString::new(config.domain_id.clone()).expect("domain_id contains NUL");
-    let display_name = CString::new(config.display_name.clone()).expect("display_name contains NUL");
-    let poll_seconds = config.poll_interval.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+pub(crate) fn in_extension() -> bool {
+    std::env::current_exe()
+        .unwrap_or_default()
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".appex"))
+}
+
+pub(crate) fn extension(config: Config, factory: Factory) -> ! {
     let _ = CONFIG.set(config);
-
-    if in_extension {
-        let _ = FACTORY.set(factory);
-        let code = unsafe { NSExtensionMain(*_NSGetArgc(), *_NSGetArgv()) };
-        std::process::exit(code)
-    }
-
-    let cmd = std::env::args().nth(1).unwrap_or_else(|| "run".into());
-    if !matches!(cmd.as_str(), "run" | "register" | "unregister" | "status") {
-        eprintln!("usage: {} [run|register|unregister|status]", exe.display());
-        std::process::exit(2)
-    }
-    if !exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
-        eprintln!("cebolla: on macOS this binary must run from inside an app bundle that embeds the");
-        eprintln!("File Provider extension. Build one with `cebolla-bundle`, then run the copy inside it.");
-        std::process::exit(2)
-    }
-    if cmd == "status" && std::env::var_os("CEBOLLA_RELAUNCHED").is_none() {
-        print!("{}", crate::status(CONFIG.get().expect("set above")));
-    }
-    if cmd == "unregister" {
-        // The snapshot describes what this domain's copy on disk has been
-        // shown; a domain registered later starts from nothing.
-        let _ = std::fs::remove_dir_all(CONFIG.get().expect("set above").state_dir());
-    }
-    let cmd = CString::new(cmd).unwrap();
-    let code = unsafe { cebolla_shim_host(cmd.as_ptr(), domain_id.as_ptr(), display_name.as_ptr(), poll_seconds) };
+    let _ = FACTORY.set(factory);
+    let code = unsafe { NSExtensionMain(*_NSGetArgc(), *_NSGetArgv()) };
     std::process::exit(code)
+}
+
+pub(crate) fn validate(_: &Config) -> Result<()> {
+    shared_dir().map(|_| ())
+}
+
+pub(crate) fn prepare_cli(config: &Config, command: &str) -> Result<()> {
+    validate(config)?;
+    if command == "status" && std::env::var_os("CEBOLLA_RELAUNCHED").is_none() {
+        print!("{}", crate::status(config));
+    }
+    let command = CString::new(command).map_err(Error::other)?;
+    unsafe { cebolla_shim_prepare(command.as_ptr()) };
+    Ok(())
+}
+
+// launchd supervises the bundled agent. LaunchServices must launch the
+// process that communicates with fileproviderd. -W ties the two lifetimes.
+pub(crate) fn launch_worker() -> ! {
+    let exe = std::env::current_exe().expect("agent executable");
+    let app = exe.ancestors().nth(3).expect("app bundle");
+    let result = std::process::Command::new("/usr/bin/open")
+        .args(["-n", "-W", "-g"])
+        .arg(app)
+        .args(["--args", "--cebolla-agent"])
+        .status();
+    std::process::exit(if result.is_ok_and(|s| s.success()) { 0 } else { 1 })
+}
+
+fn control(config: &Config, command: &str) -> Result<()> {
+    let command = CString::new(command).map_err(Error::other)?;
+    let id = CString::new(config.domain_id.as_str()).map_err(Error::other)?;
+    let name = CString::new(config.display_name.as_str()).map_err(Error::other)?;
+    let error = unsafe { cebolla_shim_control(command.as_ptr(), id.as_ptr(), name.as_ptr()) };
+    if error.is_null() {
+        return Ok(());
+    }
+    let message = unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned();
+    unsafe { free(error.cast()) };
+    Err(Error::other(message))
+}
+
+pub(crate) fn register(config: &Config) -> Result<()> {
+    control(config, "connect")
+}
+pub(crate) fn disconnect(config: &Config) -> Result<()> {
+    control(config, "disconnect")
+}
+pub(crate) fn login(config: &Config, enabled: bool) -> Result<()> {
+    control(config, if enabled { "enable" } else { "disable" })
+}
+pub(crate) fn unregister(config: &Config) -> Result<()> {
+    control(config, "remove")?;
+    // A new domain starts with an empty snapshot. Keep the control files
+    // locked until removal completes.
+    for item in std::fs::read_dir(config.state_dir())? {
+        let item = item?;
+        if matches!(item.file_name().to_str(), Some("domain" | "control.lock" | "provider.lock")) {
+            continue;
+        }
+        if item.file_type()?.is_dir() {
+            std::fs::remove_dir_all(item.path())?;
+        } else {
+            std::fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn serve(mount: &Mount, _: Factory) -> Result<()> {
+    let mut next = Some(tokio::time::Instant::now());
+    while mount.requested() {
+        if next.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            if let Err(error) = control(&mount.config, "signal") {
+                log(&error.to_string());
+            }
+            next = mount
+                .config
+                .poll_interval
+                .map(|d| tokio::time::Instant::now() + d.max(Duration::from_secs(1)));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
 }
 
 /// Build the backend on first use (the system created an extension instance).
@@ -145,7 +205,7 @@ async fn engine() -> Result<Arc<Engine>> {
     let engine = ENGINE
         .get_or_try_init(|| async {
             let factory = FACTORY.get().ok_or_else(|| Error::other("not running as the extension"))?;
-            let fs = factory().await.map_err(|e| {
+            let fs = factory(CONFIG.get().expect("extension config").clone()).await.map_err(|e| {
                 log(&format!("cebolla: backend failed to start: {e}"));
                 monitor().failed(Operation::Start, None, &e);
                 restart_later();

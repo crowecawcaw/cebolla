@@ -1,6 +1,9 @@
 use super::*;
 use std::{
-    os::windows::{fs::MetadataExt, io::AsRawHandle},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{Foundation::ERROR_NOT_A_CLOUD_FILE, Storage::FileSystem::*};
