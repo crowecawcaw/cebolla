@@ -1,6 +1,8 @@
 //! The control lock serializes start and stop across apps. A separate lease
 //! held by the worker disappears on crash. The session survives a crash, so
 //! the OS can relaunch a persistent worker, but never resurrect a stopped one.
+#[cfg(target_os = "linux")]
+use crate::linux as platform;
 #[cfg(target_os = "macos")]
 use crate::macos as platform;
 #[cfg(windows)]
@@ -167,6 +169,8 @@ fn start_inner(config: Config, make: Factory) -> Result<Mount> {
         if config.persistent != persistent.try_exists()? {
             return Err(Error::other("stop the running mount before changing persistence"));
         }
+        #[cfg(target_os = "linux")]
+        platform::check_path(&config)?;
         return Ok(Mount { config, session });
     };
     if !config.persistent && persistent.try_exists()? {
@@ -187,6 +191,11 @@ fn start_inner(config: Config, make: Factory) -> Result<Mount> {
         platform::login(&mount.config, true).and_then(|_| wait(|| mount.is_running()))
     } else {
         let serving = mount.clone();
+        #[cfg(target_os = "linux")]
+        {
+            platform::embedded(serving, make, worker)
+        }
+        #[cfg(not(target_os = "linux"))]
         thread::Builder::new()
             .name("cebolla-provider".into())
             .spawn(move || {
@@ -314,7 +323,7 @@ where
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::*;
     pub fn launch_worker() -> Result<()> {

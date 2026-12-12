@@ -6,6 +6,16 @@ permissions:
   contents: read
 
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y fuse3
+      - run: cargo +stable test --locked -p cebolla
+      - run: cargo +stable build --locked -p cebolla --example dirfs
+      - run: bash crates/cebolla/tests/fuse.sh
+
   test:
     strategy:
       fail-fast: false

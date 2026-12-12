@@ -364,7 +364,7 @@ impl Engine {
 
     /// Windows requests byte ranges. Only acknowledge a chunk after reading
     /// it in full, as intermediate Cloud Files transfers must be page aligned.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub async fn fetch_range(&self, entry: &Entry, range: Range<u64>, mut send: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         let path = self.child_path(&entry.parent, &entry.name);
         let result = async {
@@ -1088,7 +1088,7 @@ mod tests {
         assert!(engine.changes_since(&anchor).await.unwrap().changes.is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test]
     async fn ranged_fetch_preserves_offsets_and_rejects_stale_placeholders() {
         let fs = Arc::new(MemFs::default());

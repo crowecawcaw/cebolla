@@ -41,7 +41,7 @@ async fn execute<B: Backend, F: Future<Output = Result<B>> + Send + 'static>(
         [cmd, options @ ..] if cmd == "start" && (options.is_empty() || options == ["--persistent"]) => {
             let persistent = !options.is_empty();
             let mount = cebolla::start(config.clone().persistent(persistent), connect).await?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             println!("Sync root: {}", config.sync_root().display());
             while !persistent && mount.is_running()? {
                 tokio::time::sleep(Duration::from_millis(250)).await;

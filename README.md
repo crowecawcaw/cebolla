@@ -4,8 +4,8 @@ Implement one small async Rust trait; get an OS-native "cloud files"
 integration: files appear in Finder or Explorer, download on demand, and local edits are
 pushed back.
 
-Status: prototype on macOS (File Provider) and Windows (Cloud Files API).
-Linux is planned.
+Prototype support covers macOS (File Provider), Windows (Cloud Files API)
+and Linux (FUSE).
 
 ## Using it
 
@@ -41,7 +41,8 @@ the remote by someone else arrive as renames rather than delete-and-recreate.
 Either way:
 
 - Methods are `async fn`s, run on a Tokio runtime the library owns. When the
-  OS cancels a read, its future is dropped; writes run to completion.
+  OS cancels a read on macOS or Windows, its future is dropped. Linux
+  finishes the current FUSE request. Writes run to completion.
 - `read` returns any Tokio `AsyncRead`; the library reports download progress
   from the bytes that flow through it.
 - Uploads arrive as a `Content`: a local file with a known length, readable
@@ -49,7 +50,7 @@ Either way:
   `content.report_progress(bytes)` as parts go out and the OS's progress bar
   and the status follow; otherwise an upload jumps from nothing to done.
 - `list` is paged. Return `Page::all(items)` if your storage is not.
-- Remote changes are found by re-listing the directories the OS has looked at
+- On macOS and Windows, remote changes are found by re-listing the directories the OS has looked at
   and diffing, every `Config::poll_interval`. A `Backend` with a real change
   feed can implement `changes` instead, and one with a push channel can call
   `Notifier::changed()` to be asked right away.
@@ -84,7 +85,7 @@ async fn disable(mount: &cebolla::Mount) -> cebolla::Result<()> {
 }
 ```
 
-- By default the polling worker lives in your process and owns its Tokio
+- By default the worker lives in your process and owns its Tokio
   runtime. On macOS the system manages the File Provider extension separately.
   Use `.persistent(true)` for a supervised worker that outlives the host
   and starts again at user login. Install the executable in a stable location
@@ -98,7 +99,7 @@ async fn disable(mount: &cebolla::Mount) -> cebolla::Result<()> {
   from durable storage. Captured objects, arguments and transient environment
   variables are not transferred to another process.
 - `mount.stop().await?` or `cebolla::stop(&config).await?` stops syncing
-  and removes login registration. This keeps the registered folder, local
+  and removes login registration. On macOS and Windows this keeps the registered folder, local
   data, credentials and indexes. Use `cebolla::unregister(&config).await?`
   to remove the OS integration.
   A slow shutdown can time out. Retry stop after outstanding writes finish.
@@ -144,6 +145,56 @@ own these commands. The library handles only its OS launch arguments.
 - [`crates/cebolla/examples/dirfs.rs`](crates/cebolla/examples/dirfs.rs):
   a local directory (`~/CebollaDemo`) served as if it were remote. A
   `Backend`, with Unix inode numbers or Windows file IDs.
+
+## Linux
+
+Install FUSE 3 (for example, `sudo apt install fuse3` on Ubuntu). The user
+needs access to `/dev/fuse` and permission to mount with `fusermount3`.
+The Rust build needs no libfuse headers. Try the directory example in one
+terminal and use the printed mount path in another.
+
+```sh
+cargo run -p cebolla --example dirfs -- start
+# From another terminal, after closing any edited files
+cargo run -p cebolla --example dirfs -- stop
+```
+
+The default mount is `$XDG_STATE_HOME/cebolla/<domain>/files` (normally under
+`~/.local/state`). Use an absolute path to an empty directory outside the
+backend's own tree to make it easier to find in a file manager.
+
+```rust
+let config = cebolla::Config::new("account-1", "My Drive")
+    .mount_path(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("My Drive"));
+let root = config.sync_root();
+```
+
+- Embedded mounts work without systemd. For `.persistent(true)`, install
+  the executable at a stable path and call `serve_if_needed` with the same
+  configuration at launch. Cebolla enables a systemd user service that runs
+  `--cebolla-agent` at login and restarts it after failures. Startup returns
+  an error if the user manager is unavailable. Both `stop` and `unregister`
+  unmount and remove the service. The empty directory remains. The files
+  are visible only while mounted.
+- The owner can browse directories, read byte ranges, create, edit, move
+  and delete items. Requests run serially. Listings are fetched on access
+  and metadata can be cached for a second. Linux skips background polling
+  and push updates. There are no offline placeholders or shell badges.
+- Opening for editing stages a local copy in the state directory. Creating
+  a file first creates an empty backend item. Readers see staged changes.
+  Flush (including close) and fsync wait for whole-file upload. A failed
+  upload returns an error and leaves the edit staged. On orderly shutdown
+  Cebolla prints the recovery path for dirty files. There is no automatic
+  replay on restart or conflict resolution for concurrent remote edits.
+- This is a cloud storage view with UTF-8 names and owner-only permissions.
+  Links, chmod, ownership changes and persisted timestamp edits are unsupported.
+  Renaming onto an existing destination fails, which affects editors that
+  save by replacing a file. Close writers before deleting files. Directory
+  removal checks for children before calling the recursive backend delete.
+  That check cannot exclude concurrent remote creates.
+
+Run `bash crates/cebolla/tests/fuse.sh` after building the dirfs example to
+exercise a real mount in a temporary home directory.
 
 ## Windows
 
@@ -275,7 +326,7 @@ Implementation:
 - Polling a path backend costs one listing per directory the OS has opened,
   per interval. A recursive listing or a change feed for `PathBackend` would
   fix that.
-- `read` ranges are in the trait for Windows; macOS always asks for whole files.
+- `read` ranges are in the trait for Windows and Linux. macOS always asks for whole files.
 - `Status::pending` is macOS's own queue, which it refreshes at its own pace
   and caps in size; `transfers` and `failures` are exact.
 - `watch_status` checks the status file twice a second rather than being notified.
@@ -295,6 +346,7 @@ Implementation:
 - `crates/cebolla/src/engine.rs`: platform-independent core (snapshot, change log).
 - `crates/cebolla/src/status.rs`: the status report and the monitor that fills it in.
 - `crates/cebolla/src/macos/`: File Provider backend; `shim.swift` is compiled by `build.rs`.
+- `crates/cebolla/src/linux/`: FUSE callbacks and optional systemd user service.
 - `crates/cebolla/src/windows/`: native Cloud Files callbacks and placeholder reconciliation.
 - `crates/cebolla-bundle`: packaging and signing.
 - `examples/s3drive`: the S3 example application.

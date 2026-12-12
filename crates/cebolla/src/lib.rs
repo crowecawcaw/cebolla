@@ -18,13 +18,15 @@
 //! ```
 //!
 //! Backend futures run on a multi-threaded Tokio runtime owned by the library.
-//! If the OS cancels a read (`stat`, `list`, `read`), its future is dropped;
-//! writes always run to completion.
+//! On macOS and Windows, if the OS cancels a read (`stat`, `list`, `read`), its future is dropped;
+//! Linux finishes the current FUSE request. Writes run to completion.
 //!
-//! Platforms: macOS File Provider and Windows Cloud Files API.
+//! Platforms: macOS File Provider, Windows Cloud Files API and Linux FUSE.
 
 mod engine;
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod linux;
 pub use lifecycle::{serve_if_needed, start, stop, unregister, Mount};
 #[cfg(target_os = "macos")]
 mod macos;
@@ -430,10 +432,13 @@ pub struct Config {
     /// Name shown to the user (Finder sidebar, Explorer...).
     pub display_name: String,
     /// How often to look for remote changes. `None` disables polling; use
-    /// [`Backend::watch`] instead.
+    /// [`Backend::watch`] instead. Linux refreshes on access and ignores this setting.
     pub poll_interval: Option<Duration>,
     /// Ask the OS to supervise a separate worker and start it at login.
     pub persistent: bool,
+    /// Linux FUSE mount location. Defaults to a directory beside the state directory.
+    #[cfg(target_os = "linux")]
+    pub mount_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -443,6 +448,8 @@ impl Config {
             display_name: display_name.into(),
             poll_interval: Some(Duration::from_secs(30)),
             persistent: false,
+            #[cfg(target_os = "linux")]
+            mount_path: None,
         }
     }
     pub fn poll_interval(mut self, interval: Option<Duration>) -> Self {
@@ -452,6 +459,7 @@ impl Config {
 
     /// Keep serving after the host exits and at future logins. Defaults to
     /// false. The executable must call [`serve_if_needed`] at launch.
+    /// Linux requires a running systemd user manager for persistent mounts.
     pub fn persistent(mut self, enabled: bool) -> Self {
         self.persistent = enabled;
         self
@@ -488,9 +496,20 @@ impl Config {
         Ok(self.mount_dir().join("shared"))
     }
 
-    /// Explorer sync root, separate from the backend settings and indexes.
-    #[cfg(windows)]
+    /// Choose an absolute, empty directory for the Linux mount.
+    #[cfg(target_os = "linux")]
+    pub fn mount_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mount_path = Some(path.into());
+        self
+    }
+
+    /// Explorer sync root or Linux FUSE mount point.
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn sync_root(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &self.mount_path {
+            return path.clone();
+        }
         self.mount_dir().join("files")
     }
 

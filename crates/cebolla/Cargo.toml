@@ -2,7 +2,7 @@
 name = "cebolla"
 version = "0.0.1"
 edition = "2021"
-description = "Implement one async trait, get an OS-native cloud-files integration (macOS File Provider; Windows Cloud Files API)"
+description = "Implement one async trait, get an OS-native cloud-files integration (macOS File Provider; Windows Cloud Files API; Linux FUSE)"
 repository = "https://github.com/crowecawcaw/cebolla"
 
 [dependencies]
@@ -18,6 +18,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_CorrelationVector",
     "Win32_System_IO",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.16", features = ["abi-7-31"] }
+libc = "0.2"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
