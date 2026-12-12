@@ -1,7 +1,7 @@
 //! Demo backend: serves a plain local directory (`~/CebollaDemo`) as if it
 //! were a remote drive. Edit files there to simulate remote changes.
 //!
-//! Items are identified by inode number, which survives renames and moves.
+//! Items are identified by inode number or Windows file ID, which survives renames and moves.
 //!
 //! This is a [`Backend`] rather than a `PathBackend` because inodes give it
 //! real stable ids, so renames made in `~/CebollaDemo` show up as renames.
@@ -11,12 +11,32 @@ use std::{
     fs, io,
     io::SeekFrom,
     ops::Range,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+#[cfg(unix)]
+fn file_id(_: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.ino())
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path, _: &fs::Metadata) -> io::Result<u64> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64)
+}
 
 struct DirFs {
     root: PathBuf,
@@ -38,7 +58,12 @@ impl DirFs {
             return Ok(self.root.clone());
         }
         let ino: u64 = id.as_str().parse().map_err(|_| Error::NotFound)?;
-        let still_there = |p: &PathBuf| fs::symlink_metadata(p).map(|m| m.ino() == ino).unwrap_or(false);
+        let still_there = |p: &PathBuf| {
+            fs::symlink_metadata(p)
+                .and_then(|m| file_id(p, &m))
+                .map(|n| n == ino)
+                .unwrap_or(false)
+        };
         let mut index = self.index.lock().unwrap();
         if let Some(p) = index.get(&ino).filter(|p| still_there(p)) {
             return Ok(p.clone());
@@ -52,7 +77,7 @@ impl DirFs {
                 if meta.is_dir() {
                     stack.push(de.path());
                 }
-                index.insert(meta.ino(), de.path());
+                index.insert(file_id(&de.path(), &meta)?, de.path());
             }
         }
         index.get(&ino).cloned().ok_or(Error::NotFound)
@@ -62,7 +87,7 @@ impl DirFs {
         if dir == self.root {
             return Ok(ItemId::root());
         }
-        Ok(ItemId::new(fs::metadata(dir)?.ino().to_string()))
+        Ok(ItemId::new(file_id(dir, &fs::metadata(dir)?)?.to_string()))
     }
 
     fn entry(&self, path: &Path) -> Result<Entry> {
@@ -79,9 +104,10 @@ impl DirFs {
             created: meta.created().ok(),
             ..metadata
         };
-        self.index.lock().unwrap().insert(meta.ino(), path.to_path_buf());
+        let ino = file_id(path, &meta)?;
+        self.index.lock().unwrap().insert(ino, path.to_path_buf());
         Ok(Entry {
-            id: ItemId::new(meta.ino().to_string()),
+            id: ItemId::new(ino.to_string()),
             parent: self.id_of_dir(path.parent().ok_or(Error::NotFound)?)?,
             name: path.file_name().ok_or(Error::NotFound)?.to_string_lossy().into_owned(),
             metadata,
@@ -89,7 +115,7 @@ impl DirFs {
     }
 
     fn new_child(&self, parent: &ItemId, name: &str) -> Result<PathBuf> {
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        if name.is_empty() || name.contains('/') || (cfg!(windows) && name.contains(['\\', ':'])) || name == "." || name == ".." {
             return Err(Error::PermissionDenied);
         }
         let path = self.path(parent)?.join(name);
@@ -191,7 +217,7 @@ impl Backend for DirFs {
 /// The real home directory, even inside the extension's sandbox (where $HOME
 /// points into ~/Library/Containers/<bundle id>/Data).
 fn real_home() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
     match home.find("/Library/Containers/") {
         Some(i) => PathBuf::from(&home[..i]),
         None => PathBuf::from(home),

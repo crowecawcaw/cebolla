@@ -1,11 +1,11 @@
 # cebolla
 
 Implement one small async Rust trait; get an OS-native "cloud files"
-integration: files appear in Finder, download on demand, and local edits are
+integration: files appear in Finder or Explorer, download on demand, and local edits are
 pushed back.
 
-Status: prototype. macOS (File Provider) works; Windows (Cloud Files API) and
-Linux are not started.
+Status: prototype on macOS (File Provider) and Windows (Cloud Files API).
+Linux is planned.
 
 ## Using it
 
@@ -94,7 +94,49 @@ account), is yours to add.
   `target/tools/rustfs`, or point `RUSTFS_BIN` at it.
 - [`crates/cebolla/examples/dirfs.rs`](crates/cebolla/examples/dirfs.rs):
   a local directory (`~/CebollaDemo`) served as if it were remote. A
-  `Backend`, with inode numbers as ids.
+  `Backend`, with Unix inode numbers or Windows file IDs.
+
+## Windows
+
+Use a local NTFS volume on Windows 10 or 11 with the Cloud Files filter
+(`cldflt`) enabled. Build with Rust's MSVC toolchain and the Windows SDK.
+No app bundle is needed.
+
+```powershell
+cargo run -p cebolla --example dirfs -- run
+# From another terminal, open the path printed by run
+cargo run -p cebolla --example dirfs -- status
+# After stopping run with Ctrl+C
+cargo run -p cebolla --example dirfs -- unregister
+```
+
+For the demo, add files to `%USERPROFILE%\CebollaDemo` to simulate the
+remote. The Explorer folder is `Config::sync_root()`, normally
+`%LOCALAPPDATA%\cebolla\demo\files`. If set, `XDG_STATE_HOME` replaces
+`LOCALAPPDATA`. For S3, use the same `configure` options as below, then
+`cargo run -p s3drive -- run`. The demo saves credentials in plain text.
+
+- `run` registers the root and serves it in the foreground. `register`
+  only registers it. Open the printed folder directly or pin it to Quick
+  Access. There is no installer, sidebar extension or auto-start service.
+- The root is listed at startup. Opening a subfolder requests its pages
+  from the backend. Opening a file hydrates its contents. Remote changes
+  invalidate clean cached content on the next poll or notification.
+- Cebolla scans populated folders for local writes about every two seconds.
+  Leave the provider running until uploads finish. For managed placeholders,
+  Windows waits for backend approval of deletes and in-root renames. A
+  backend error rejects the operation. Moves outside the root are rejected.
+- When the provider process is stopped, Windows can still allow local
+  changes. Missing paths never trigger remote deletes or renames at
+  restart. The remote name reappears and a local rename can leave an
+  extra copy. Concurrent edits have no automatic conflict resolution.
+- `unregister` removes online-only placeholders. Windows keeps hydrated
+  files. Move those files out before registering again. Account settings
+  and Cebolla's state are retained.
+
+To test the native integration, build the `dirfs` example and run
+`pwsh -File crates/cebolla/tests/cloud-files.ps1`. The test uses isolated
+temporary directories and unregisters its root on exit.
 
 ## macOS
 
@@ -142,7 +184,7 @@ a signing identity.
 
 Extension logs: `log stream --predicate 'process == "<binary name>"'`.
 
-## How it behaves
+### How macOS behaves
 
 - What the OS has been shown is saved to disk (in the extension's container),
   so restarts are invisible and changes made while nothing was running are
@@ -165,8 +207,8 @@ Design questions the interface does not answer yet:
   accounts, or a GUI app, need a `serve` / mount-management split.
 - **Read-only is all-or-nothing** (`Metadata::read_only`), and the root is
   always writable.
-- **Names** are passed to the OS as they are: no handling of duplicates,
-  case-insensitive clashes or characters an OS forbids.
+- **Names** must be valid and unique on the target filesystem. Windows
+  rejects invalid components. There is no name escaping or disambiguation.
 - `Error` has no conflict variant (it comes with write preconditions).
 
 Implementation:
@@ -195,5 +237,6 @@ Implementation:
 - `crates/cebolla/src/engine.rs`: platform-independent core (snapshot, change log).
 - `crates/cebolla/src/status.rs`: the status report and the monitor that fills it in.
 - `crates/cebolla/src/macos/`: File Provider backend; `shim.swift` is compiled by `build.rs`.
+- `crates/cebolla/src/windows/`: native Cloud Files callbacks and placeholder reconciliation.
 - `crates/cebolla-bundle`: packaging and signing.
 - `examples/s3drive`: the S3 example application.

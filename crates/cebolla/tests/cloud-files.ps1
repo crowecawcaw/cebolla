@@ -1,0 +1,73 @@
+# Run after cargo build -p cebolla --example dirfs. Use a separate process so
+# that cldflt sees application I/O, not operations by the sync provider itself.
+$ErrorActionPreference = 'Stop'
+$exe = (Resolve-Path 'target/debug/examples/dirfs.exe').Path
+$base = Join-Path ([IO.Path]::GetTempPath()) ("cebolla-" + [guid]::NewGuid())
+$source = Join-Path $base CebollaDemo
+$root = Join-Path $base 'cebolla/demo/files'
+$log = Join-Path $base errors.log
+$profileDir = $env:USERPROFILE
+$state = $env:XDG_STATE_HOME
+
+function Wait-Until([scriptblock] $test) {
+    for ($i = 0; $i -lt 100; $i++) {
+        if ($provider.HasExited) { throw 'Provider exited' }
+        if (& $test) { return }
+        Start-Sleep -Milliseconds 150
+    }
+    throw "Timeout waiting for $test"
+}
+
+try {
+    $env:USERPROFILE = $base
+    $env:XDG_STATE_HOME = $base
+    $null = New-Item -ItemType Directory -Path "$source/nested" -Force
+    $data = [byte[]]::new(524301)
+    [Random]::new(42).NextBytes($data)
+    [IO.File]::WriteAllBytes("$source/nested/item", $data)
+    [IO.File]::WriteAllText("$source/top", 'first')
+    $provider = Start-Process $exe -ArgumentList run -WindowStyle Hidden -PassThru -RedirectStandardError $log
+    Wait-Until { Test-Path "$root/nested" }
+    if ((Get-Content "$base/cebolla/demo/state/snapshot.json" -Raw).Contains('"item"')) { throw 'Eager listing' }
+    if ((Get-FileHash "$root/nested/item").Hash -ne (Get-FileHash "$source/nested/item").Hash) { throw 'Hydration failed' }
+    [IO.File]::WriteAllText("$root/local", 'new')
+    Wait-Until { Test-Path "$source/local" }
+    [IO.File]::WriteAllText("$root/local", 'edited')
+    Wait-Until { [IO.File]::ReadAllText("$source/local") -eq 'edited' }
+    Rename-Item "$root/local" renamed
+    Wait-Until { Test-Path "$source/renamed" }
+    Start-Sleep -Seconds 3
+    [IO.File]::WriteAllText("$source/renamed", 'remote')
+    Wait-Until { [IO.File]::ReadAllText("$root/renamed") -eq 'remote' }
+    Remove-Item -LiteralPath "$root/renamed"
+    Wait-Until { !(Test-Path "$source/renamed") }
+    # Simulate backend refusal. Windows must see a failed operation, and the
+    # local placeholder must stay where it was.
+    $lock = [IO.File]::Open("$source/top", 'Open', 'Read', 'Read')
+    try {
+        $denied = 0
+        try { [IO.File]::Move("$root/top", "$root/refused") } catch { $denied++ }
+        try { [IO.File]::Delete("$root/top") } catch { $denied++ }
+        if ($denied -ne 2 -or !(Test-Path "$root/top")) { throw 'Mutation was not rejected' }
+    } finally { $lock.Dispose() }
+    Remove-Item -LiteralPath "$source/top"
+    Wait-Until { !(Test-Path "$root/top") }
+    # With no callback provider, a local disappearance must never be
+    # interpreted as consent to remove a remote object.
+    $provider.Kill()
+    $provider.WaitForExit()
+    try { [IO.File]::Delete("$root/nested/item") } catch { }
+    $provider = Start-Process $exe -ArgumentList run -WindowStyle Hidden -PassThru -RedirectStandardError "$base/restart.log"
+    Wait-Until { Test-Path "$root/nested/item" }
+    if (!(Test-Path "$source/nested/item")) { throw 'Replayed an offline delete' }
+    Write-Output 'Windows Cloud Files roundtrip passed'
+} finally {
+    if ($provider -and !$provider.HasExited) { $provider.Kill(); $provider.WaitForExit() }
+    if (Test-Path $log) { Get-Content $log }
+    & $exe unregister
+    $env:USERPROFILE = $profileDir
+    $env:XDG_STATE_HOME = $state
+    if ($LASTEXITCODE -eq 0 -and (Resolve-Path $base).Path -eq $base) {
+        Remove-Item -LiteralPath $base -Force -Recurse
+    }
+}

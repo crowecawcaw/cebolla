@@ -82,13 +82,17 @@ impl<B: Backend> DynBackend for B {
 /// Whether the OS would see no difference between two states of an item.
 /// With a content version, timestamps are not compared: stores report them
 /// at different precisions from different calls.
-fn same(a: &Entry, b: &Entry) -> bool {
+pub(crate) fn same(a: &Entry, b: &Entry) -> bool {
+    a.parent == b.parent && a.name == b.name && a.metadata.read_only == b.metadata.read_only && same_content(a, b)
+}
+
+pub(crate) fn same_content(a: &Entry, b: &Entry) -> bool {
     let (ma, mb) = (&a.metadata, &b.metadata);
     let content = match (&ma.version, &mb.version) {
         (Some(va), Some(vb)) => va == vb,
         _ => ma.size == mb.size && ma.modified == mb.modified,
     };
-    a.parent == b.parent && a.name == b.name && ma.kind == mb.kind && ma.read_only == mb.read_only && content
+    ma.kind == mb.kind && content
 }
 
 pub(crate) struct ChangeSet {
@@ -282,6 +286,16 @@ impl Engine {
         &*self.fs
     }
 
+    #[cfg(windows)]
+    pub fn tracked(&self, id: &ItemId) -> bool {
+        self.state.lock().unwrap().dirs.contains_key(id)
+    }
+
+    #[cfg(windows)]
+    pub fn children(&self, id: &ItemId) -> Option<HashMap<ItemId, Entry>> {
+        self.state.lock().unwrap().dirs.get(id).cloned()
+    }
+
     pub fn anchor(&self) -> String {
         let st = self.state.lock().unwrap();
         format!("{}:{}", st.nonce, st.generation)
@@ -346,6 +360,35 @@ impl Engine {
                 None => return Ok(all),
             }
         }
+    }
+
+    /// Windows requests byte ranges. Only acknowledge a chunk after reading
+    /// it in full, as intermediate Cloud Files transfers must be page aligned.
+    #[cfg(windows)]
+    pub async fn fetch_range(&self, entry: &Entry, range: Range<u64>, mut send: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let path = self.child_path(&entry.parent, &entry.name);
+        let result = async {
+            let current = self.fs.stat(&entry.id).await?;
+            if !same_content(entry, &current) {
+                return Err(Error::unavailable("placeholder is stale"));
+            }
+            let total = range.end - range.start;
+            let transfer = self.monitor.begin(Direction::Download, path.clone(), total);
+            let mut reader = self.fs.read(&entry.id, Some(range.clone())).await?;
+            let mut buf = vec![0; 256 * 1024];
+            let mut offset = range.start;
+            while offset < range.end {
+                let n = (range.end - offset).min(buf.len() as u64) as usize;
+                reader.read_exact(&mut buf[..n]).await?;
+                send(offset, &buf[..n])?;
+                offset += n as u64;
+                transfer.progress(offset - range.start);
+            }
+            Ok(())
+        }
+        .await;
+        self.note(Operation::Read, Some((&key(&entry.id), Some(&path))), &result);
+        result
     }
 
     /// Download a file's contents to `dest`, reporting `(bytes done, total)`.
@@ -1043,6 +1086,28 @@ mod tests {
         let anchor = engine.anchor();
         fs.items.lock().unwrap().insert(ItemId::new("a"), versioned(11));
         assert!(engine.changes_since(&anchor).await.unwrap().changes.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ranged_fetch_preserves_offsets_and_rejects_stale_placeholders() {
+        let fs = Arc::new(MemFs::default());
+        let bytes: Vec<u8> = (0..300_123).map(|i| (i % 251) as u8).collect();
+        fs.put("a", &ItemId::root(), "file", Kind::File, &bytes);
+        let engine = Engine::new(Arc::new(fs.clone()), None, Monitor::in_memory()).await;
+        let entry = engine.stat(&ItemId::new("a")).await.unwrap();
+        let mut received = Vec::new();
+        engine
+            .fetch_range(&entry, 4096..300_123, |offset, data| {
+                assert_eq!(offset as usize, received.len() + 4096);
+                received.extend_from_slice(data);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(received, bytes[4096..]);
+        fs.put("a", &ItemId::root(), "file", Kind::File, b"changed");
+        assert!(engine.fetch_range(&entry, 0..1, |_, _| panic!("stale transfer")).await.is_err());
     }
 
     #[tokio::test]

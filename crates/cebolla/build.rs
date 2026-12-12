@@ -50,6 +50,7 @@ fn main() {
         for entry in std::fs::read_dir(bin.join("../lib/swift/macosx")).into_iter().flatten().flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("libswiftCompatibility") {
+                #[cfg(unix)]
                 let _ = std::os::unix::fs::symlink(entry.path(), compat.join(name));
             }
         }

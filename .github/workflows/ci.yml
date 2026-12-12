@@ -1,0 +1,46 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rustfs: macos-aarch64
+            sha256: 4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f
+          - os: windows-latest
+            rustfs: windows-x86_64
+            sha256: d8f58a799836d964bd16440a042028d870130288b7c0c0924471983027d8dce8
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable fmt --all -- --check
+      - name: Install RustFS for S3 roundtrips
+        shell: pwsh
+        run: |
+          $archive = "rustfs-${{ matrix.rustfs }}-v1.0.7.zip"
+          Invoke-WebRequest "https://github.com/rustfs/rustfs/releases/download/1.0.7/$archive" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne "${{ matrix.sha256 }}") { throw "RustFS checksum mismatch" }
+          Expand-Archive $archive -DestinationPath target/tools
+          $bin = (Get-ChildItem target/tools -Recurse -File -Include rustfs,rustfs.exe).FullName
+          if ($IsMacOS) { chmod +x $bin }
+          "RUSTFS_BIN=$bin" >> $env:GITHUB_ENV
+      - run: cargo +stable build --locked --workspace --all-targets
+      - run: cargo +stable test --locked --workspace
+      - name: Exercise Windows placeholders
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Service cldflt -ErrorAction SilentlyContinue) {
+            ./crates/cebolla/tests/cloud-files.ps1
+          } else {
+            Write-Warning "Cloud Files filter unavailable on this runner"
+          }

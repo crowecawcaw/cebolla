@@ -20,14 +20,15 @@
 //! If the OS cancels a read (`stat`, `list`, `read`), its future is dropped;
 //! writes always run to completion.
 //!
-//! Platforms: macOS File Provider (implemented). Windows Cloud Files API and
-//! Linux are planned behind the same traits.
+//! Platforms: macOS File Provider and Windows Cloud Files API.
 
 mod engine;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod path;
 mod status;
+#[cfg(windows)]
+mod windows;
 
 pub use status::{Counts, Direction, Failure, Operation, Pending, Progress, Status, StatusWatcher, SyncState, Transfer};
 
@@ -457,7 +458,7 @@ impl Config {
     }
 
     /// A directory for this mount's persistent data (indexes, caches). The
-    /// library keeps its own state here too, and removes the directory when
+    /// library keeps its own state here too, and on macOS removes the directory when
     /// the mount is unregistered.
     pub fn state_dir(&self) -> PathBuf {
         self.mount_dir().join("state")
@@ -472,6 +473,12 @@ impl Config {
         return Ok(macos::shared_dir()?.join(self.dir_name()));
         #[cfg(not(target_os = "macos"))]
         Ok(self.mount_dir().join("shared"))
+    }
+
+    /// Explorer sync root, separate from the backend settings and indexes.
+    #[cfg(windows)]
+    pub fn sync_root(&self) -> PathBuf {
+        self.mount_dir().join("files")
     }
 
     fn mount_dir(&self) -> PathBuf {
@@ -523,7 +530,8 @@ pub fn watch_status(config: &Config, on_change: impl FnMut(Status) + Send + 'sta
 ///
 /// On macOS the same executable serves as the app (run it with `run`,
 /// `register`, `unregister` or `status`) and as the extension (launched by
-/// the system).
+/// the system). On Windows, `run` registers the sync root and serves it in
+/// the foreground. `register`, `unregister` and `status` exit immediately.
 pub fn run<B, M, Fut>(config: Config, make: M) -> !
 where
     B: Backend,
@@ -541,7 +549,15 @@ where
             }),
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if let Err(error) = windows::run(config, make) {
+            eprintln!("cebolla: {error}");
+            std::process::exit(1);
+        }
+        std::process::exit(0)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (config, make);
         eprintln!("cebolla: this platform is not supported yet");
